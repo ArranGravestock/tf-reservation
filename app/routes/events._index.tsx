@@ -490,11 +490,13 @@ export default function EventsIndex() {
             const going = userSignedUpSet.has(event.id);
             const preview = signupEmojiPreview?.[event.id];
             return (
+              // Wrapper so the glow can spill outside the card, which clips its own contents.
+              <div key={event.id} className="featured-glow relative mb-8">
+                <div aria-hidden="true" className="featured-glow-ring" />
               <Link
-                key={event.id}
                 to={`/events/${event.id}`}
                 // isolate + explicit z-indexes: photo, then tint, then glow, then text.
-                className={`group relative isolate mb-8 flex flex-col justify-end overflow-hidden rounded-3xl bg-gradient-to-br from-[#f56772] via-[#f0718f] to-[#8b5cf6] text-white shadow-lg shadow-[#f56772]/20 dark:shadow-none transition-transform active:scale-[0.99] ${
+                className={`group relative z-[1] isolate flex flex-col justify-end overflow-hidden rounded-3xl bg-gradient-to-br from-[#f56772] via-[#f0718f] to-[#8b5cf6] text-white shadow-lg shadow-[#f56772]/20 dark:shadow-none transition-transform active:scale-[0.99] ${
                   event.feature_image_id ? FEATURE_FRAME_MIN_HEIGHT : ""
                 }`}
               >
@@ -584,6 +586,7 @@ export default function EventsIndex() {
                   </div>
                 </div>
               </Link>
+              </div>
             );
           })}
         {renderMonths(gridMonths)}

@@ -77,3 +77,50 @@ body {
   max-width: 100%;
   overflow-x: hidden;
 }
+
+/* Featured event card: animated gradient glow behind the card on hover/focus. */
+@property --glow-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes glow-spin {
+  to {
+    --glow-angle: 360deg;
+  }
+}
+
+.featured-glow-ring {
+  position: absolute;
+  inset: -2px;
+  z-index: 0;
+  border-radius: calc(1.5rem + 2px);
+  background: conic-gradient(
+    from var(--glow-angle),
+    #f56772,
+    #f0718f,
+    #8b5cf6,
+    #38bdf8,
+    #f59e0b,
+    #f56772
+  );
+  filter: blur(18px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.4s ease;
+  animation: glow-spin 4s linear infinite;
+  animation-play-state: paused;
+}
+
+.featured-glow:hover .featured-glow-ring,
+.featured-glow:focus-within .featured-glow-ring {
+  opacity: 0.8;
+  animation-play-state: running;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .featured-glow-ring {
+    animation: none;
+  }
+}
