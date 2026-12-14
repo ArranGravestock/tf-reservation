@@ -3,7 +3,7 @@ import { EventForm } from "~/components/EventForm";
 import type { Route } from "./+types/events.create";
 import { requireAdmin } from "~/lib/auth.server";
 import { getDb, createCustomEvent, getHostCandidates, setEventHosts, deleteUnusedImages } from "~/lib/db.server";
-import { parseEventExtrasWithImage, parseHostIds, parseLocationCoords } from "~/lib/eventForm.server";
+import { parseEntryFee, parseEventExtrasWithImage, parseHostIds, parseLocationCoords } from "~/lib/eventForm.server";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Create event – Terrible Football Liverpool" }];
@@ -30,6 +30,8 @@ export async function action({ request }: Route.ActionArgs) {
     return { error: "Please choose a valid date." };
   }
 
+  const fee = parseEntryFee(formData);
+  if (fee.error) return { error: fee.error };
   const db = getDb();
   const { extras, error } = await parseEventExtrasWithImage(formData, db, null);
   if (error) return { error };
@@ -43,6 +45,7 @@ export async function action({ request }: Route.ActionArgs) {
       extras,
       coords: parseLocationCoords(formData),
       featured: formData.get("featured") === "on",
+      entryFeePence: fee.pence,
     });
     setEventHosts(db, event.id, parseHostIds(formData));
     return redirect(`/events/${event.id}`);

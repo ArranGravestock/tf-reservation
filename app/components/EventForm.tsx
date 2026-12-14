@@ -1,4 +1,5 @@
 import { Form, Link } from "react-router";
+import { entryFeeInputValue } from "~/lib/eventExtras";
 import { HostPicker, type HostOption } from "~/components/HostPicker";
 import { LocationPicker } from "~/components/LocationPicker";
 import { MarkdownEditor } from "~/components/MarkdownEditor";
@@ -30,6 +31,7 @@ type Props = {
     featured?: number;
     location_lat?: number | null;
     location_lng?: number | null;
+    entry_fee_pence?: number | null;
   };
   extras?: Partial<EventExtras>;
   hostIds?: number[];
@@ -99,7 +101,28 @@ export function EventForm({
             <label htmlFor="time" className={eventLabelClass}>Time</label>
             <input id="time" type="text" name="time" defaultValue={event.time ?? ""} placeholder={EVENT_DEFAULT_TIME} className={eventInputClass} />
           </div>
+          <div className="flex-1 min-w-[120px]">
+            <label htmlFor="entry_fee" className={eventLabelClass}>Entry fee</label>
+            <div className="relative">
+              <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[15px] text-neutral-500 dark:text-neutral-400">£</span>
+              <input
+                id="entry_fee"
+                type="text"
+                inputMode="decimal"
+                name="entry_fee"
+                defaultValue={entryFeeInputValue(event.entry_fee_pence)}
+                placeholder="Free"
+                pattern="£?\s*\d+(\.\d{1,2})?"
+                title="An amount in pounds, like 5 or 4.50. Leave empty for free."
+                aria-describedby="entry_fee_hint"
+                className={`${eventInputClass} pl-7`}
+              />
+            </div>
+          </div>
         </div>
+        <p id="entry_fee_hint" className="-mt-2 text-[13px] text-neutral-500 dark:text-neutral-400">
+          Leave the entry fee empty for a free event.
+        </p>
         <div>
           <label htmlFor="location" className={eventLabelClass}>Location</label>
           <LocationPicker

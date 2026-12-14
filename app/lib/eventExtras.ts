@@ -123,3 +123,18 @@ export function fillContentPlaceholders(
     .replaceAll("{{location}}", values.location)
     .replaceAll("{{date}}", values.date);
 }
+
+/** Largest entry fee accepted from the form: £1,000. */
+export const MAX_ENTRY_FEE_PENCE = 100_000;
+
+/** "Free" for no fee, else "£5" / "£5.50". */
+export function formatEntryFee(pence: number | null | undefined): string {
+  if (!pence || pence <= 0) return "Free";
+  return pence % 100 === 0 ? `£${pence / 100}` : `£${(pence / 100).toFixed(2)}`;
+}
+
+/** Fee as the edit form shows it: "5" or "5.50"; empty when free. */
+export function entryFeeInputValue(pence: number | null | undefined): string {
+  if (!pence || pence <= 0) return "";
+  return pence % 100 === 0 ? String(pence / 100) : (pence / 100).toFixed(2);
+}

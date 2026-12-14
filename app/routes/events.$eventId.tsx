@@ -27,7 +27,7 @@ import {
   startCheckin,
 } from "~/lib/checkin.server";
 import { EventCheckin, type CheckinView } from "~/components/EventCheckin";
-import { fillContentPlaceholders, imageUrl } from "~/lib/eventExtras";
+import { fillContentPlaceholders, imageUrl, formatEntryFee } from "~/lib/eventExtras";
 import { SocialLinks } from "~/components/SocialLinks";
 import { CroppedImage, FEATURE_FRAME_HEIGHT } from "~/components/CroppedImage";
 import { DEFAULT_PROFILE_EMOJI } from "~/lib/emoji";
@@ -490,6 +490,17 @@ export default function EventDetail() {
           </h1>
           <p className="text-[15px] text-neutral-500 dark:text-neutral-400 mb-1.5">
             {formatDate(event.event_date)} at {time}
+          </p>
+          <p className="text-[15px] mb-1.5">
+            <span
+              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[13px] font-semibold ${
+                event.entry_fee_pence
+                  ? "bg-[#f56772]/15 text-[#d94452] dark:text-[#ff8a93]"
+                  : "bg-green-500/15 text-green-700 dark:text-green-300"
+              }`}
+            >
+              {event.entry_fee_pence ? `${formatEntryFee(event.entry_fee_pence)} entry` : "Free entry"}
+            </span>
           </p>
           <p className="text-[15px] text-neutral-500 dark:text-neutral-400 mb-1.5">
             {location}

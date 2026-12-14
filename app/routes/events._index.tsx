@@ -6,7 +6,7 @@ import { getDb, ensureSaturdayEvents, isEventEnded, isEventStarted, isUserBlocke
 import { DEFAULT_PROFILE_EMOJI } from "~/lib/emoji";
 import { blockedMessage } from "~/lib/blocks";
 import { SessionImage } from "~/components/SessionImage";
-import { imageUrl, parseCrop } from "~/lib/eventExtras";
+import { imageUrl, parseCrop, formatEntryFee } from "~/lib/eventExtras";
 import { CroppedImage, FEATURE_FRAME_MIN_HEIGHT } from "~/components/CroppedImage";
 
 export function meta({}: Route.MetaArgs) {
@@ -38,7 +38,7 @@ export async function loader({ request }: { request: Request }) {
   const db = getDb();
   ensureSaturdayEvents(db, 12);
   const rows = db.prepare(
-    `SELECT e.id, e.event_date, e.created_at, e.title, e.description, e.location, e.time, e.custom, e.cancelled, e.featured, e.feature_image_id, e.feature_image_crop,
+    `SELECT e.id, e.event_date, e.created_at, e.title, e.description, e.location, e.time, e.custom, e.cancelled, e.featured, e.feature_image_id, e.feature_image_crop, e.entry_fee_pence,
        COUNT(s.id) + COALESCE(SUM(s.guest_count), 0) as signup_count
      FROM events e
      LEFT JOIN event_signups s ON s.event_id = e.id
@@ -207,6 +207,22 @@ function formatBlockedDate(unixSeconds: number) {
   });
 }
 
+/** "Free" or the fee, as a small pill on event cards. */
+function EntryFeeBadge({ pence }: { pence: number | null | undefined }) {
+  const free = !pence || pence <= 0;
+  return (
+    <span
+      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-semibold ${
+        free
+          ? "bg-green-500/15 text-green-700 dark:text-green-300"
+          : "bg-[#f56772]/15 text-[#d94452] dark:text-[#ff8a93]"
+      }`}
+    >
+      {free ? "Free" : `${formatEntryFee(pence)} entry`}
+    </span>
+  );
+}
+
 export default function EventsIndex() {
   const { months, featuredEvents, archiveMonths, archiveCount, location, time, userSignedUpEventIds, signupEmojiPreview, blockedUntil, blockedReason, isAdmin } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
@@ -310,6 +326,9 @@ export default function EventsIndex() {
         </span>
         <span className="text-[15px] text-neutral-600 dark:text-neutral-300">
           {formatDate(event.event_date)} at {event.time?.trim() || time}
+        </span>
+        <span>
+          <EntryFeeBadge pence={event.entry_fee_pence} />
         </span>
         <span
           className="text-[13px] text-neutral-500 dark:text-neutral-400 line-clamp-2"
@@ -552,8 +571,11 @@ export default function EventsIndex() {
                       <p className="mt-2 text-[16px] text-white/90 max-w-xl">{event.description}</p>
                     )}
                     <div className="mt-4 flex flex-col gap-1 text-[15px] text-white/90">
-                      <span>
+                      <span className="flex flex-wrap items-center gap-2">
                         {formatDate(event.event_date)} at {event.time?.trim() || time}
+                        <span className="inline-flex items-center rounded-full bg-white/20 backdrop-blur-sm px-2.5 py-0.5 text-[13px] font-semibold text-white">
+                          {formatEntryFee(event.entry_fee_pence)}
+                        </span>
                       </span>
                       <span className="text-white/75">{event.location?.trim() || location}</span>
                     </div>

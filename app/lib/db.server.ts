@@ -185,6 +185,8 @@ function createDb(): Database.Database {
     // Coordinates of `location`, saved when it's picked from search or the map.
     ["location_lat", "REAL"],
     ["location_lng", "REAL"],
+    // Entry fee in pence; null means free.
+    ["entry_fee_pence", "INTEGER"],
     // Check-in: when it was opened and by whom, the point players must be near,
     // and whether the 1-hour deadline has been processed (missed check-ins blocked).
     ["checkin_started_at", "INTEGER"],
@@ -552,6 +554,8 @@ export type Event = {
   feature_image_crop?: string | null;
   location_lat?: number | null;
   location_lng?: number | null;
+  /** Null means free. */
+  entry_fee_pence?: number | null;
   checkin_started_at?: number | null;
   checkin_started_by?: number | null;
   checkin_lat?: number | null;
@@ -943,6 +947,8 @@ export function updateEvent(
     featured?: boolean;
     extras?: EventExtras;
     coords?: { lat: number; lng: number } | null;
+    /** Null or 0 means free. */
+    entryFeePence?: number | null;
   }
 ) {
   const fields: string[] = [];
@@ -974,6 +980,10 @@ export function updateEvent(
   if (updates.featured !== undefined) {
     fields.push("featured = ?");
     values.push(updates.featured ? 1 : 0);
+  }
+  if (updates.entryFeePence !== undefined) {
+    fields.push("entry_fee_pence = ?");
+    values.push(updates.entryFeePence && updates.entryFeePence > 0 ? Math.round(updates.entryFeePence) : null);
   }
   if (updates.coords !== undefined) {
     fields.push("location_lat = ?", "location_lng = ?");
@@ -1010,6 +1020,8 @@ export function createCustomEvent(
     featured?: boolean;
     extras?: EventExtras;
     coords?: { lat: number; lng: number } | null;
+    /** Null or 0 means free. */
+    entryFeePence?: number | null;
   }
 ): Event {
   const extras = extrasToRow(
@@ -1027,9 +1039,9 @@ export function createCustomEvent(
   );
   const run = db
     .prepare(
-      `INSERT INTO events (event_date, title, description, location, time, featured, custom,
+      `INSERT INTO events (event_date, title, description, location, time, featured, entry_fee_pence, custom,
          content, social_links, whatsapp_link, whatsapp_note, donation_link, donation_label, show_banner, feature_image_id, feature_image_crop)
-       VALUES (@event_date, @title, @description, @location, @time, @featured, 1,
+       VALUES (@event_date, @title, @description, @location, @time, @featured, @entry_fee_pence, 1,
          @content, @social_links, @whatsapp_link, @whatsapp_note, @donation_link, @donation_label, @show_banner, @feature_image_id, @feature_image_crop)`
     )
     .run({
@@ -1039,6 +1051,7 @@ export function createCustomEvent(
       location: opts.location || null,
       time: opts.time || null,
       featured: opts.featured ? 1 : 0,
+      entry_fee_pence: opts.entryFeePence && opts.entryFeePence > 0 ? Math.round(opts.entryFeePence) : null,
       ...extras,
     });
   if (opts.coords) {

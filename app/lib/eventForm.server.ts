@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { parseCrop, type EventExtras } from "./eventExtras";
+import { parseCrop, MAX_ENTRY_FEE_PENCE, type EventExtras } from "./eventExtras";
 import { MAX_IMAGE_BYTES, saveImage, sniffImageMime } from "./db.server";
 
 function text(formData: FormData, name: string): string | null {
@@ -13,6 +13,21 @@ export function parseLocationCoords(formData: FormData): { lat: number; lng: num
   const lng = parseFloat(String(formData.get("location_lng") ?? ""));
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
   return { lat, lng };
+}
+
+/**
+ * The entry fee field, in pence. Empty or 0 means free (null).
+ * Accepts "5", "5.5", "5.50" and "£5".
+ */
+export function parseEntryFee(formData: FormData): { pence: number | null; error?: string } {
+  const raw = String(formData.get("entry_fee") ?? "").trim().replace(/^£/, "").trim();
+  if (!raw) return { pence: null };
+  if (!/^\d+(\.\d{1,2})?$/.test(raw)) {
+    return { pence: null, error: "Entry fee must be an amount in pounds, like 5 or 4.50. Leave it empty for free." };
+  }
+  const pence = Math.round(parseFloat(raw) * 100);
+  if (pence > MAX_ENTRY_FEE_PENCE) return { pence: null, error: "Entry fee can't be more than £1,000." };
+  return { pence: pence > 0 ? pence : null };
 }
 
 /** User ids submitted by the HostPicker. */
