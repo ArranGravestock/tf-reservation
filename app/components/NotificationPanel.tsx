@@ -1,23 +1,27 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useFetcher, useLocation } from "react-router";
+import { CheckinQuickAction, type CheckinQuickState } from "~/components/EventCheckin";
 
 export type PanelNotice = {
   id: number;
   /** Null for direct messages, which aren't tied to an event. */
   event_id: number | null;
-  kind: "update" | "cancelled" | "message";
+  kind: "update" | "cancelled" | "message" | "checkin";
   important: boolean;
   message: string;
   event_date: string | null;
   event_title: string | null;
   created_at: number;
   read: boolean;
+  /** For "checkin" notices: the user's live check-in state, so they can check in from here. */
+  checkin?: CheckinQuickState | null;
 };
 
 const NOTICE_HEADINGS: Record<PanelNotice["kind"], string> = {
   update: "Event update",
   cancelled: "Event cancelled",
   message: "Message from the organisers",
+  checkin: "Check-in is open",
 };
 
 function formatEventDate(isoDate: string) {
@@ -119,6 +123,11 @@ function NotificationItem({
             {notice.message}
           </p>
         </Link>
+        {notice.checkin && (
+          <div className="mt-2">
+            <CheckinQuickAction state={notice.checkin} />
+          </div>
+        )}
       </div>
       {!read && (
         <fetcher.Form method="post" action="/notifications/read" className="shrink-0">

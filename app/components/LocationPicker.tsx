@@ -47,9 +47,10 @@ function formatPlace(name: string | null | undefined, address: string | null | u
 }
 
 /** A dropdown row. `prediction` is set for Google results; OpenStreetMap results carry their text only. */
-type Suggestion = { id: string; main: string; secondary: string; prediction?: any };
+type Suggestion = { id: string; main: string; secondary: string; prediction?: any; coords?: { lat: number; lng: number } };
 
 type PhotonFeature = {
+  geometry?: { coordinates?: [number, number] };
   properties: {
     osm_type?: string;
     osm_id?: number;
@@ -75,7 +76,7 @@ async function searchOpenStreetMap(query: string, signal: AbortSignal): Promise<
   const { features } = (await res.json()) as { features: PhotonFeature[] };
   const seen = new Set<string>();
   const out: Suggestion[] = [];
-  for (const { properties: p } of features) {
+  for (const { properties: p, geometry } of features) {
     const streetLine = [p.housenumber, p.street].filter(Boolean).join(" ");
     const main = p.name || streetLine;
     if (!main) continue;
@@ -85,7 +86,8 @@ async function searchOpenStreetMap(query: string, signal: AbortSignal): Promise<
     const key = `${main}|${secondary}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ id: `${p.osm_type}${p.osm_id}` || key, main, secondary });
+    const c = geometry?.coordinates;
+    out.push({ id: `${p.osm_type}${p.osm_id}` || key, main, secondary, coords: c ? { lat: c[1], lng: c[0] } : undefined });
   }
   return out;
 }
@@ -98,6 +100,8 @@ type Props = {
   /** Google Maps browser key. Without one, the picker is a text field with a live map preview. */
   apiKey?: string | null;
   inputClassName: string;
+  /** Saved coordinates of `defaultValue`, if known. */
+  defaultCoords?: { lat: number; lng: number } | null;
 };
 
 /**
@@ -106,8 +110,11 @@ type Props = {
  * address are written into the plain-text `location` field, which the event
  * page already embeds as a map.
  */
-export function LocationPicker({ id, name, defaultValue = "", placeholder = "", apiKey, inputClassName }: Props) {
+export function LocationPicker({ id, name, defaultValue = "", placeholder = "", apiKey, inputClassName, defaultCoords = null }: Props) {
   const [value, setValue] = useState(defaultValue);
+  // Coordinates of the picked place, submitted as location_lat/location_lng (used
+  // for check-in). Cleared when the text is edited by hand, since they'd no longer match.
+  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(defaultCoords);
   const [previewQuery, setPreviewQuery] = useState(defaultValue || placeholder);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -147,11 +154,15 @@ export function LocationPicker({ id, name, defaultValue = "", placeholder = "", 
   async function choosePlace(place: any) {
     await place.fetchFields({ fields: ["displayName", "formattedAddress", "location"] });
     setValue(formatPlace(place.displayName, place.formattedAddress));
-    if (place.location) placePin(place.location);
+    if (place.location) {
+      placePin(place.location);
+      setCoords({ lat: place.location.lat(), lng: place.location.lng() });
+    }
     sessionTokenRef.current = null; // a selection ends the billing session
   }
 
   async function reverseGeocode(latLng: any) {
+    setCoords({ lat: latLng.lat(), lng: latLng.lng() });
     setResolving(true);
     try {
       const { results } = await geocoderRef.current.geocode({ location: latLng });
@@ -304,6 +315,7 @@ export function LocationPicker({ id, name, defaultValue = "", placeholder = "", 
     setValue(text);
     if (!s.prediction) {
       setPreviewQuery(text);
+      setCoords(s.coords ?? null);
       return;
     }
     setResolving(true);
@@ -330,6 +342,12 @@ export function LocationPicker({ id, name, defaultValue = "", placeholder = "", 
 
   return (
     <div>
+      {coords && (
+        <>
+          <input type="hidden" name={`${name}_lat`} value={coords.lat} />
+          <input type="hidden" name={`${name}_lng`} value={coords.lng} />
+        </>
+      )}
       <div className="relative">
         <input
           id={id}
@@ -344,6 +362,7 @@ export function LocationPicker({ id, name, defaultValue = "", placeholder = "", 
           aria-activedescendant={showList && activeIndex >= 0 ? `${id}-opt-${activeIndex}` : undefined}
           onChange={(e) => {
             setValue(e.target.value);
+            setCoords(null);
             setSearchText(e.target.value);
             setOpen(true);
           }}

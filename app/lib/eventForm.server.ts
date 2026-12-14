@@ -7,6 +7,14 @@ function text(formData: FormData, name: string): string | null {
   return typeof v === "string" ? v.trim() || null : null;
 }
 
+/** Coordinates of the picked location (LocationPicker's location_lat/location_lng), if any. */
+export function parseLocationCoords(formData: FormData): { lat: number; lng: number } | null {
+  const lat = parseFloat(String(formData.get("location_lat") ?? ""));
+  const lng = parseFloat(String(formData.get("location_lng") ?? ""));
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { lat, lng };
+}
+
 /** User ids submitted by the HostPicker. */
 export function parseHostIds(formData: FormData): number[] {
   return formData

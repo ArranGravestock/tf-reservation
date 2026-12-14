@@ -4,6 +4,7 @@ import type { Route } from "./+types/events._index";
 import { requireVerifiedUser, isAdmin } from "~/lib/auth.server";
 import { getDb, ensureSaturdayEvents, isEventEnded, isEventStarted, isUserBlocked, type Event } from "~/lib/db.server";
 import { DEFAULT_PROFILE_EMOJI } from "~/lib/emoji";
+import { blockedMessage } from "~/lib/blocks";
 import { SessionImage } from "~/components/SessionImage";
 import { imageUrl, parseCrop } from "~/lib/eventExtras";
 import { CroppedImage, FEATURE_FRAME_MIN_HEIGHT } from "~/components/CroppedImage";
@@ -91,6 +92,7 @@ export async function loader({ request }: { request: Request }) {
     userSignedUpEventIds: [...userSignedUpSet],
     signupEmojiPreview,
     blockedUntil: isUserBlocked(user) ? user.blocked_until! : null,
+    blockedReason: user.blocked_reason ?? null,
     isAdmin: isAdmin(user),
   };
 }
@@ -162,13 +164,13 @@ export async function action({ request }: { request: Request }) {
       bulkSave: true,
       signedUp,
       removed,
-      ...(blocked && { error: `You're blocked from signing up for events until ${formatBlockedDate(user.blocked_until!)} due to repeated lateness.` }),
+      ...(blocked && { error: blockedMessage(user.blocked_until!, user.blocked_reason) }),
     };
   }
 
   if (intent !== "bulk_signup") return null;
   if (isUserBlocked(user)) {
-    return { error: `You're blocked from signing up for events until ${formatBlockedDate(user.blocked_until!)} due to repeated lateness.` };
+    return { error: blockedMessage(user.blocked_until!, user.blocked_reason) };
   }
   const rawIds = formData.getAll("eventId");
   const eventIds = rawIds
@@ -206,7 +208,7 @@ function formatBlockedDate(unixSeconds: number) {
 }
 
 export default function EventsIndex() {
-  const { months, featuredEvents, archiveMonths, archiveCount, location, time, userSignedUpEventIds, signupEmojiPreview, blockedUntil, isAdmin } = useLoaderData<typeof loader>();
+  const { months, featuredEvents, archiveMonths, archiveCount, location, time, userSignedUpEventIds, signupEmojiPreview, blockedUntil, blockedReason, isAdmin } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const [bulkMode, setBulkMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -443,7 +445,7 @@ export default function EventsIndex() {
       <div className="max-w-2xl lg:max-w-5xl mx-auto">
         {blockedUntil && (
           <div className="rounded-2xl bg-amber-500/10 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 px-4 py-3 mb-4 text-[15px]">
-            You&apos;re blocked from signing up for events until {formatBlockedDate(blockedUntil)} due to repeated lateness.
+            {blockedMessage(blockedUntil, blockedReason)}
           </div>
         )}
         <div className="flex flex-wrap items-center justify-between gap-4 mb-4">

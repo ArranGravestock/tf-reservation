@@ -182,9 +182,30 @@ function createDb(): Database.Database {
     ["show_banner", "INTEGER NOT NULL DEFAULT 0"],
     ["feature_image_id", "INTEGER"],
     ["feature_image_crop", "TEXT"], // JSON { x, y, w, h } fractions of the original image
+    // Coordinates of `location`, saved when it's picked from search or the map.
+    ["location_lat", "REAL"],
+    ["location_lng", "REAL"],
+    // Check-in: when it was opened and by whom, the point players must be near,
+    // and whether the 1-hour deadline has been processed (missed check-ins blocked).
+    ["checkin_started_at", "INTEGER"],
+    ["checkin_started_by", "INTEGER"],
+    ["checkin_lat", "REAL"],
+    ["checkin_lng", "REAL"],
+    ["checkin_processed", "INTEGER NOT NULL DEFAULT 0"],
   ] as const) {
     eventCols = db.prepare("PRAGMA table_info(events)").all() as { name: string }[];
     if (!eventCols.some((c) => c.name === col)) db.exec(`ALTER TABLE events ADD COLUMN ${col} ${def}`);
+  }
+  for (const [col, def] of [
+    // null (not yet), 'checked_in', 'pending' (asked a host to verify), 'rejected' (host said no), 'missed'.
+    ["checkin_status", "TEXT"],
+    ["checked_in_at", "INTEGER"],
+    ["checkin_method", "TEXT"], // 'location' | 'host'
+    ["checkin_distance_m", "INTEGER"],
+    ["checkin_requested_at", "INTEGER"],
+  ] as const) {
+    const signupColsNow = db.prepare("PRAGMA table_info(event_signups)").all() as { name: string }[];
+    if (!signupColsNow.some((c) => c.name === col)) db.exec(`ALTER TABLE event_signups ADD COLUMN ${col} ${def}`);
   }
   // Drop the legacy UNIQUE(event_date) constraint so multiple events (e.g. a
   // custom event alongside the regular recurring one) can share a date. SQLite
@@ -321,6 +342,11 @@ function createDb(): Database.Database {
     db.exec("ALTER TABLE users ADD COLUMN deletion_token_expires INTEGER");
     db.exec("ALTER TABLE users ADD COLUMN scheduled_deletion_at INTEGER");
   }
+  cols = db.prepare("PRAGMA table_info(users)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === "blocked_reason")) {
+    // Why blocked_until is set: 'late' (repeat lateness) or 'missed_checkin'. NULL = legacy (lateness).
+    db.exec("ALTER TABLE users ADD COLUMN blocked_reason TEXT");
+  }
 
   // Enforce case-insensitive uniqueness for usernames and emails at the DB level
   // (the app also checks with LOWER(), but these indexes guard against races and
@@ -416,6 +442,7 @@ export type User = {
   last_name?: string | null;
   late_count?: number;
   blocked_until?: number | null;
+  blocked_reason?: string | null;
   message_banned?: number;
   deletion_token?: string | null;
   deletion_token_expires?: number | null;
@@ -523,6 +550,13 @@ export type Event = {
   show_banner?: number;
   feature_image_id?: number | null;
   feature_image_crop?: string | null;
+  location_lat?: number | null;
+  location_lng?: number | null;
+  checkin_started_at?: number | null;
+  checkin_started_by?: number | null;
+  checkin_lat?: number | null;
+  checkin_lng?: number | null;
+  checkin_processed?: number;
 };
 
 /** The page content regular (recurring) events had before it became editable — the template's starting point. */
@@ -679,6 +713,13 @@ export function isEventStarted(event: { event_date: string; time?: string | null
   return Date.now() >= start.getTime();
 }
 
+/** Kick-off as unix seconds (server-local time, like the other event time helpers). */
+export function eventStartTimestamp(event: { event_date: string; time?: string | null }): number {
+  const [y, m, d] = event.event_date.split("-").map(Number);
+  const { hour, minute } = parseEventTime(event.time);
+  return Math.floor(new Date(y, (m || 1) - 1, d || 1, hour, minute, 0, 0).getTime() / 1000);
+}
+
 /** True if the event start time + 2 hours is in the past (event has ended). */
 export function isEventEnded(event: { event_date: string; time?: string | null }): boolean {
   const [y, m, d] = event.event_date.split("-").map(Number);
@@ -706,6 +747,8 @@ export type EventSignup = {
 
 const DELETION_SWEEP_INTERVAL_MS = 15 * 60 * 1000;
 let lastDeletionSweepAt = 0;
+const CHECKIN_SWEEP_INTERVAL_MS = 30 * 1000;
+let lastCheckinSweepAt = 0;
 
 export function getDb(): Database.Database {
   if (!_db) {
@@ -718,6 +761,10 @@ export function getDb(): Database.Database {
   if (now - lastDeletionSweepAt > DELETION_SWEEP_INTERVAL_MS) {
     lastDeletionSweepAt = now;
     sweepExpiredAccountDeletions(_db);
+  }
+  if (now - lastCheckinSweepAt > CHECKIN_SWEEP_INTERVAL_MS) {
+    lastCheckinSweepAt = now;
+    processCheckinDeadlines(_db);
   }
   return _db;
 }
@@ -895,6 +942,7 @@ export function updateEvent(
     content?: string | null;
     featured?: boolean;
     extras?: EventExtras;
+    coords?: { lat: number; lng: number } | null;
   }
 ) {
   const fields: string[] = [];
@@ -927,6 +975,10 @@ export function updateEvent(
     fields.push("featured = ?");
     values.push(updates.featured ? 1 : 0);
   }
+  if (updates.coords !== undefined) {
+    fields.push("location_lat = ?", "location_lng = ?");
+    values.push(updates.coords?.lat ?? null, updates.coords?.lng ?? null);
+  }
   if (updates.extras !== undefined) {
     // content is part of extras; it wins over a separately passed `content`.
     const row = extrasToRow(updates.extras);
@@ -957,6 +1009,7 @@ export function createCustomEvent(
     content?: string | null;
     featured?: boolean;
     extras?: EventExtras;
+    coords?: { lat: number; lng: number } | null;
   }
 ): Event {
   const extras = extrasToRow(
@@ -988,6 +1041,13 @@ export function createCustomEvent(
       featured: opts.featured ? 1 : 0,
       ...extras,
     });
+  if (opts.coords) {
+    db.prepare("UPDATE events SET location_lat = ?, location_lng = ? WHERE id = ?").run(
+      opts.coords.lat,
+      opts.coords.lng,
+      run.lastInsertRowid
+    );
+  }
   return db.prepare("SELECT * FROM events WHERE id = ?").get(run.lastInsertRowid) as Event;
 }
 
@@ -1112,7 +1172,8 @@ export function setEventHost(
 }
 
 /** 'update' / 'cancelled' are tied to an event; 'message' is sent directly to chosen users. */
-export type NoticeKind = "update" | "cancelled" | "message";
+/** 'checkin' is sent to everyone signed up when check-in opens, and carries a check-in button. */
+export type NoticeKind = "update" | "cancelled" | "message" | "checkin";
 
 export type Notice = {
   id: number;
@@ -1139,7 +1200,7 @@ const NOTICE_VISIBLE_TO_USER = `(
 
 export function createNotice(
   db: Database.Database,
-  opts: { eventId: number; message: string; createdBy?: number; kind?: "update" | "cancelled" }
+  opts: { eventId: number; message: string; createdBy?: number; kind?: "update" | "cancelled" | "checkin" }
 ): Notice {
   const run = db
     .prepare("INSERT INTO notices (event_id, message, created_by, kind) VALUES (?, ?, ?, ?)")
@@ -1418,4 +1479,144 @@ export function getLateWarningForUser(db: Database.Database, userId: number): La
 
 export function acknowledgeLateWarning(db: Database.Database, userId: number, signupId: number): void {
   db.prepare("UPDATE event_signups SET late_ack = 1 WHERE id = ? AND user_id = ?").run(signupId, userId);
+}
+
+
+// ---------------------------------------------------------------------------
+// Check-in
+// ---------------------------------------------------------------------------
+
+/** Players have this long after check-in opens to check in. */
+export const CHECKIN_WINDOW_SECONDS = 60 * 60;
+/** Missing check-in blocks sign-ups for this long. */
+export const CHECKIN_BLOCK_SECONDS = 7 * 24 * 60 * 60;
+/** Hosts (not just admins) may open check-in from this long before kick-off. */
+export const HOST_CHECKIN_LEAD_SECONDS = 60 * 60;
+export const DEFAULT_CHECKIN_RADIUS_M = 300;
+
+export type CheckinStatus = "checked_in" | "pending" | "rejected" | "missed";
+
+export function getCheckinRadius(db: Database.Database): number {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = 'checkin_radius_m'").get() as
+    | { value: string }
+    | undefined;
+  const n = row ? parseInt(row.value, 10) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_CHECKIN_RADIUS_M;
+}
+
+export function setCheckinRadius(db: Database.Database, metres: number): void {
+  db.prepare(
+    "INSERT INTO app_settings (key, value) VALUES ('checkin_radius_m', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).run(String(Math.round(metres)));
+}
+
+/** Unix seconds by which players must have checked in, or null if check-in hasn't opened. */
+export function checkinDeadline(event: Pick<Event, "checkin_started_at">): number | null {
+  return event.checkin_started_at ? event.checkin_started_at + CHECKIN_WINDOW_SECONDS : null;
+}
+
+/** Block a user from signing up for a week (never shortens an existing, longer block). */
+function blockForMissedCheckin(db: Database.Database, userId: number, now: number) {
+  db.prepare(
+    `UPDATE users SET blocked_until = ?, blocked_reason = 'missed_checkin'
+     WHERE id = ? AND (blocked_until IS NULL OR blocked_until < ?)`
+  ).run(now + CHECKIN_BLOCK_SECONDS, userId, now + CHECKIN_BLOCK_SECONDS);
+}
+
+/**
+ * Mark a signup as missed: no check-in by the deadline (or a host rejected it
+ * afterwards). Blocks the user for a week and tells them why.
+ */
+export function markCheckinMissed(db: Database.Database, event: Event, userId: number, notifyFrom: number): void {
+  const now = Math.floor(Date.now() / 1000);
+  db.prepare(
+    `UPDATE event_signups SET checkin_status = 'missed',
+       attendance_status = COALESCE(attendance_status, 'did_not_attend')
+     WHERE event_id = ? AND user_id = ?`
+  ).run(event.id, userId);
+  blockForMissedCheckin(db, userId, now);
+  const until = new Date((now + CHECKIN_BLOCK_SECONDS) * 1000).toLocaleDateString("en-GB", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+  createDirectNotice(db, {
+    userIds: [userId],
+    createdBy: notifyFrom,
+    message: `You didn't check in to ${event.title?.trim() || "the event"} on ${event.event_date}, so you can't sign up for events until ${until}.`,
+  });
+}
+
+/**
+ * Close any check-ins whose hour is up: everyone signed up who hasn't checked
+ * in (and isn't waiting on a host) is marked missed and blocked. Idempotent.
+ */
+export function processCheckinDeadlines(db: Database.Database): void {
+  const now = Math.floor(Date.now() / 1000);
+  const due = db
+    .prepare(
+      `SELECT * FROM events
+       WHERE checkin_started_at IS NOT NULL AND checkin_processed = 0 AND cancelled = 0
+         AND checkin_started_at + ? <= ?`
+    )
+    .all(CHECKIN_WINDOW_SECONDS, now) as Event[];
+  for (const event of due) {
+    db.transaction(() => {
+      const missed = db
+        .prepare(
+          `SELECT user_id FROM event_signups
+           WHERE event_id = ? AND (checkin_status IS NULL OR checkin_status = 'rejected')`
+        )
+        .all(event.id) as { user_id: number }[];
+      for (const { user_id } of missed) markCheckinMissed(db, event, user_id, event.checkin_started_by ?? user_id);
+      db.prepare("UPDATE events SET checkin_processed = 1 WHERE id = ?").run(event.id);
+    })();
+    console.log(`[checkin] Closed check-in for event ${event.id}`);
+  }
+}
+
+/** A player's live check-in state for one event, for check-in buttons outside the event page. */
+export type UserCheckinState = {
+  eventId: number;
+  open: boolean;
+  deadline: number | null;
+  status: CheckinStatus | null;
+};
+
+/** Check-in state for this user across the given events (only events they're signed up for). */
+export function getCheckinStatesForUser(
+  db: Database.Database,
+  userId: number,
+  eventIds: number[]
+): Record<number, UserCheckinState> {
+  const ids = [...new Set(eventIds)];
+  if (ids.length === 0) return {};
+  const rows = db
+    .prepare(
+      `SELECT e.id, e.checkin_started_at, e.checkin_processed, e.cancelled, s.checkin_status
+       FROM events e JOIN event_signups s ON s.event_id = e.id AND s.user_id = ?
+       WHERE e.id IN (${ids.map(() => "?").join(",")})`
+    )
+    .all(userId, ...ids) as {
+    id: number;
+    checkin_started_at: number | null;
+    checkin_processed: number;
+    cancelled: number;
+    checkin_status: CheckinStatus | null;
+  }[];
+  const now = Math.floor(Date.now() / 1000);
+  return Object.fromEntries(
+    rows.map((r) => {
+      const deadline = r.checkin_started_at ? r.checkin_started_at + CHECKIN_WINDOW_SECONDS : null;
+      return [
+        r.id,
+        {
+          eventId: r.id,
+          deadline,
+          open: !!deadline && !r.checkin_processed && !r.cancelled && now < deadline,
+          status: r.checkin_status,
+        },
+      ];
+    })
+  );
 }

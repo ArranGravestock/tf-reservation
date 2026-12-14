@@ -4,7 +4,7 @@ import type { Route } from "./+types/events.$eventId.edit";
 import { requireAdmin } from "~/lib/auth.server";
 import { EventForm } from "~/components/EventForm";
 import { getDb, cancelEvent, updateEvent, getEventHosts, getHostCandidates, setEventHosts, eventExtras, deleteUnusedImages, type Event } from "~/lib/db.server";
-import { parseEventExtrasWithImage, parseHostIds } from "~/lib/eventForm.server";
+import { parseEventExtrasWithImage, parseHostIds, parseLocationCoords } from "~/lib/eventForm.server";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Edit event – Terrible Football Liverpool" }];
@@ -70,6 +70,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     time: text("time"),
     featured: formData.get("featured") === "on",
     extras,
+    coords: parseLocationCoords(formData),
   });
   setEventHosts(db, id, parseHostIds(formData));
   deleteUnusedImages(db); // e.g. the image this one replaced

@@ -3,11 +3,35 @@ import { Form, Link, useLoaderData, useActionData } from "react-router";
 import QRCode from "qrcode";
 import type { Route } from "./+types/events.$eventId";
 import { isAdmin, requireAdmin, requireVerifiedUser } from "~/lib/auth.server";
-import { getDb, isEventEnded, isEventStarted, isEventDate, getEventHosts, isUserBlocked, eventExtras, LATE_BLOCK_SECONDS, type Event } from "~/lib/db.server";
+import {
+  getDb,
+  isEventEnded,
+  isEventStarted,
+  isEventDate,
+  getEventHosts,
+  isUserBlocked,
+  eventExtras,
+  eventStartTimestamp,
+  processCheckinDeadlines,
+  checkinDeadline,
+  getCheckinRadius,
+  type Event,
+} from "~/lib/db.server";
+import {
+  canStartCheckin,
+  cancelCheckin,
+  checkInWithLocation,
+  hostDecideCheckin,
+  parseLatLng,
+  requestHostVerification,
+  startCheckin,
+} from "~/lib/checkin.server";
+import { EventCheckin, type CheckinView } from "~/components/EventCheckin";
 import { fillContentPlaceholders, imageUrl } from "~/lib/eventExtras";
 import { SocialLinks } from "~/components/SocialLinks";
 import { CroppedImage, FEATURE_FRAME_HEIGHT } from "~/components/CroppedImage";
 import { DEFAULT_PROFILE_EMOJI } from "~/lib/emoji";
+import { blockedMessage } from "~/lib/blocks";
 import { renderMarkdown } from "~/lib/markdown.server";
 import { MARKDOWN_CONTENT_CLASS } from "~/lib/markdownStyles";
 
@@ -25,6 +49,7 @@ export async function loader({ request, params }: { request: Request; params: Pr
   const id = parseInt(eventId, 10);
   if (Number.isNaN(id)) throw new Response("Not found", { status: 404 });
   const db = getDb();
+  processCheckinDeadlines(db); // so check-in state below is up to date
   const event = db
     .prepare("SELECT * FROM events WHERE id = ?")
     .get(id) as Event | undefined;
@@ -34,8 +59,8 @@ export async function loader({ request, params }: { request: Request; params: Pr
   // but are read-only — treated as ended below.
   const eventCancelled = !!event.cancelled;
   const signups = db.prepare(
-    `SELECT u.id, u.username, u.first_name, u.last_name, u.profile_emoji, s.created_at as signed_up_at, COALESCE(s.guest_count, 0) as guest_count, s.attendance_status FROM event_signups s JOIN users u ON u.id = s.user_id WHERE s.event_id = ? ORDER BY s.created_at ASC`
-  ).all(id) as { id: number; username: string; first_name: string | null; last_name: string | null; profile_emoji: string | null; signed_up_at: number; guest_count: number; attendance_status: string | null }[];
+    `SELECT u.id, u.username, u.first_name, u.last_name, u.profile_emoji, s.created_at as signed_up_at, COALESCE(s.guest_count, 0) as guest_count FROM event_signups s JOIN users u ON u.id = s.user_id WHERE s.event_id = ? ORDER BY s.created_at ASC`
+  ).all(id) as { id: number; username: string; first_name: string | null; last_name: string | null; profile_emoji: string | null; signed_up_at: number; guest_count: number }[];
   const userSignedUp = signups.some((s) => s.id === user.id);
   const currentUserSignup = signups.find((s) => s.id === user.id);
   const eventEnded = isEventEnded(event) || eventCancelled;
@@ -54,6 +79,7 @@ export async function loader({ request, params }: { request: Request; params: Pr
   const hosts = getEventHosts(db, id);
   const userIsHost = hosts.some((h) => h.id === user.id);
   const extras = eventExtras(event);
+  const checkin = loadCheckinView(db, event, user.id, isAdmin(user), userIsHost);
   const qr = (link: string | null) => (link ? QRCode.toDataURL(link, { width: 220, margin: 1 }) : Promise.resolve(null));
   const [donationQrCode, whatsappQrCode] = await Promise.all([qr(extras.donation_link), qr(extras.whatsapp_link)]);
   const content = extras.content?.trim()
@@ -80,6 +106,7 @@ export async function loader({ request, params }: { request: Request; params: Pr
     contentHtml,
     whatsappQrCode,
     extras,
+    checkin,
   };
 }
 
@@ -88,9 +115,7 @@ export async function action({ request, params }: { request: Request; params: Pr
   const id = parseInt(eventId, 10);
   if (Number.isNaN(id)) return { error: "Invalid event" };
   const db = getDb();
-  const event = db.prepare("SELECT id, event_date, time, custom, cancelled FROM events WHERE id = ?").get(id) as
-    | { id: number; event_date: string; time: string | null; custom: number; cancelled: number }
-    | undefined;
+  const event = db.prepare("SELECT * FROM events WHERE id = ?").get(id) as Event | undefined;
   if (!event) return { error: "Event not found" };
   if (!isEventDate(event.event_date) && !event.custom) return { error: "Event not found" };
   // Read-only: this also keeps sign-ups intact, which is how the cancellation
@@ -122,52 +147,8 @@ export async function action({ request, params }: { request: Request; params: Pr
     return { adminRemoved: removed };
   }
 
-  if (intent === "admin_mark_attendance") {
-    await requireAdmin(request);
-    const rawStatus = formData.get("status");
-    const status =
-      rawStatus === "late" || rawStatus === "attended" || rawStatus === "did_not_attend" ? rawStatus : null;
-    const userIds = formData
-      .getAll("userId")
-      .map((v) => parseInt(String(v), 10))
-      .filter((n) => !Number.isNaN(n));
-    let updated = 0;
-    const getSignupStmt = db.prepare(
-      "SELECT attendance_status FROM event_signups WHERE event_id = ? AND user_id = ?"
-    );
-    // Reset late_ack to 0 (unseen) whenever newly marked late, so the user gets
-    // a fresh dismissable warning on next login.
-    const updateStmt = db.prepare(
-      "UPDATE event_signups SET attendance_status = ?, late_ack = ? WHERE event_id = ? AND user_id = ?"
-    );
-    const incrementLateStmt = db.prepare("UPDATE users SET late_count = late_count + 1 WHERE id = ?");
-    const getLateCountStmt = db.prepare("SELECT late_count FROM users WHERE id = ?");
-    const blockStmt = db.prepare("UPDATE users SET blocked_until = ? WHERE id = ?");
-    const upcomingSignupsStmt = db.prepare(
-      `SELECT s.id, e.event_date, e.time FROM event_signups s JOIN events e ON e.id = s.event_id WHERE s.user_id = ?`
-    );
-    const removeSignupStmt = db.prepare("DELETE FROM event_signups WHERE id = ?");
-    for (const uid of userIds) {
-      const existing = getSignupStmt.get(id, uid) as { attendance_status: string | null } | undefined;
-      if (!existing) continue;
-      const wasLate = existing.attendance_status === "late";
-      updateStmt.run(status, status === "late" ? 0 : 1, id, uid);
-      updated++;
-      if (status === "late" && !wasLate) {
-        incrementLateStmt.run(uid);
-        const { late_count } = getLateCountStmt.get(uid) as { late_count: number };
-        // Second (or later) time marked late: block sign-ups for a week and pull
-        // them out of every event they haven't already attended.
-        if (late_count >= 2) {
-          blockStmt.run(Math.floor(Date.now() / 1000) + LATE_BLOCK_SECONDS, uid);
-          const otherSignups = upcomingSignupsStmt.all(uid) as { id: number; event_date: string; time: string | null }[];
-          for (const s of otherSignups) {
-            if (!isEventEnded(s)) removeSignupStmt.run(s.id);
-          }
-        }
-      }
-    }
-    return { attendanceUpdated: updated };
+  if (typeof intent === "string" && intent.startsWith("checkin_")) {
+    return handleCheckinAction(db, event, intent, formData, request);
   }
 
   if (intent === "update_guests") {
@@ -189,7 +170,7 @@ export async function action({ request, params }: { request: Request; params: Pr
   const user = await requireVerifiedUser(request);
   if (isUserBlocked(user)) {
     return {
-      error: `You're blocked from signing up for events until ${formatBlockedDate(user.blocked_until!)} due to repeated lateness.`,
+      error: blockedMessage(user.blocked_until!, user.blocked_reason),
       blocked: true,
     };
   }
@@ -200,6 +181,104 @@ export async function action({ request, params }: { request: Request; params: Pr
     return { success: true };
   } catch (e) {
     return { error: "You are already signed up for this event." };
+  }
+}
+
+/** Everything the check-in UI needs, shaped for this user (players see only their own status). */
+function loadCheckinView(
+  db: ReturnType<typeof getDb>,
+  event: Event,
+  userId: number,
+  userIsAdmin: boolean,
+  userIsHost: boolean
+): CheckinView | null {
+  if (event.cancelled) return null;
+  const mine = db
+    .prepare("SELECT checkin_status FROM event_signups WHERE event_id = ? AND user_id = ?")
+    .get(event.id, userId) as { checkin_status: string | null } | undefined;
+  const canManage = userIsAdmin || userIsHost;
+  if (!event.checkin_started_at && !canManage) return null;
+  const start = canStartCheckin(event, { isAdmin: userIsAdmin, isHost: userIsHost, startTimestamp: eventStartTimestamp(event) });
+  const rows = canManage
+    ? (db
+        .prepare(
+          `SELECT u.id AS userId, u.username, u.first_name, u.last_name, u.profile_emoji,
+             s.checkin_status AS status, s.checkin_method AS method, s.checkin_distance_m AS distance
+           FROM event_signups s JOIN users u ON u.id = s.user_id
+           WHERE s.event_id = ?
+           ORDER BY CASE s.checkin_status WHEN 'pending' THEN 0 WHEN 'checked_in' THEN 2 ELSE 1 END, s.created_at`
+        )
+        .all(event.id) as CheckinView["rows"])
+    : [];
+  return {
+    startedAt: event.checkin_started_at ?? null,
+    deadline: checkinDeadline(event),
+    processed: !!event.checkin_processed,
+    radius: getCheckinRadius(db),
+    signedUp: !!mine,
+    myStatus: mine?.checkin_status ?? null,
+    canManage,
+    canStart: start.ok,
+    startBlockedReason: start.ok ? null : start.reason,
+    canCancel: userIsAdmin && !!event.checkin_started_at && !event.checkin_processed,
+    rows,
+  };
+}
+
+async function handleCheckinAction(
+  db: ReturnType<typeof getDb>,
+  event: Event,
+  intent: string,
+  formData: FormData,
+  request: Request
+) {
+  const user = await requireVerifiedUser(request);
+  const userIsAdmin = isAdmin(user);
+  const userIsHost = getEventHosts(db, event.id).some((h) => h.id === user.id);
+
+  switch (intent) {
+    case "checkin_start": {
+      const allowed = canStartCheckin(event, {
+        isAdmin: userIsAdmin,
+        isHost: userIsHost,
+        startTimestamp: eventStartTimestamp(event),
+      });
+      if (!allowed.ok) return { checkinError: allowed.reason };
+      const result = await startCheckin(db, event, {
+        userId: user.id,
+        address: event.location?.trim() || DEFAULT_LOCATION,
+        starterPoint: parseLatLng(formData.get("lat"), formData.get("lng")),
+      });
+      return result.ok ? { checkinStarted: true } : { checkinError: result.reason };
+    }
+    case "checkin_cancel": {
+      if (!userIsAdmin) return { checkinError: "Only admins can cancel check-in." };
+      return cancelCheckin(db, event) ? { checkinCancelled: true } : { checkinError: "Check-in can't be cancelled now." };
+    }
+    case "checkin_location": {
+      const point = parseLatLng(formData.get("lat"), formData.get("lng"));
+      const accuracy = parseFloat(String(formData.get("accuracy") ?? ""));
+      if (!point) return { checkinError: "Couldn't read your location. Please try again." };
+      const result = checkInWithLocation(db, event, user.id, { ...point, accuracy: Number.isFinite(accuracy) ? accuracy : 0 });
+      return result.ok ? { checkedIn: true } : { checkinError: result.reason };
+    }
+    case "checkin_request": {
+      const result = requestHostVerification(db, event, user);
+      return result.ok ? { checkinRequested: true } : { checkinError: result.reason };
+    }
+    case "checkin_decide": {
+      if (!userIsAdmin && !userIsHost) return { checkinError: "Only hosts and admins can do that." };
+      if (!event.checkin_started_at) return { checkinError: "Check-in hasn't started." };
+      const target = parseInt(String(formData.get("userId") ?? ""), 10);
+      const decision = formData.get("decision");
+      if (Number.isNaN(target) || (decision !== "approve" && decision !== "reject")) {
+        return { checkinError: "Invalid request." };
+      }
+      hostDecideCheckin(db, event, target, decision === "approve", user.id);
+      return { checkinDecided: true };
+    }
+    default:
+      return { checkinError: "Unknown check-in action." };
   }
 }
 
@@ -255,7 +334,7 @@ function formatBlockedDate(unixSeconds: number) {
 }
 
 export default function EventDetail() {
-  const { event, signups, userSignedUp, currentUserGuestCount, isAdmin, eventEnded, eventStarted, eventCancelled, isFirstTimer, hosts, userIsHost, donationQrCode, whatsappQrCode, contentHtml, extras } = useLoaderData<typeof loader>();
+  const { event, signups, userSignedUp, currentUserGuestCount, isAdmin, eventEnded, eventStarted, eventCancelled, isFirstTimer, hosts, userIsHost, donationQrCode, whatsappQrCode, contentHtml, extras, checkin } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const [signupModalOpen, setSignupModalOpen] = useState(false);
   const [signupConfirmModalOpen, setSignupConfirmModalOpen] = useState(false);
@@ -318,9 +397,6 @@ export default function EventDetail() {
       setSignupConfirmIsEditMode(false);
     }
     if (actionData && "adminRemoved" in actionData) {
-      setSelectedSignupIds(new Set());
-    }
-    if (actionData && "attendanceUpdated" in actionData) {
       setSelectedSignupIds(new Set());
     }
   }, [actionData]);
@@ -401,6 +477,7 @@ export default function EventDetail() {
             This event has already started. Sign-ups are closed.
           </div>
         )}
+        {checkin && <EventCheckin view={checkin} />}
 
         {userSignedUp && !eventCancelled && (
           <div className="rounded-2xl bg-green-500/10 dark:bg-green-500/15 text-green-700 dark:text-green-400 px-4 py-3 mb-6 text-[15px]">
@@ -461,7 +538,7 @@ export default function EventDetail() {
           </div>
         )}
 
-        {actionData?.error && !("blocked" in actionData && actionData.blocked) && (
+        {actionData && "error" in actionData && actionData.error && !("blocked" in actionData && actionData.blocked) && (
           <div className="rounded-2xl bg-amber-500/10 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 px-4 py-3 mb-6 text-[15px]">
             {actionData.error}
           </div>
@@ -615,49 +692,6 @@ export default function EventDetail() {
                       />
                       Select all
                     </label>
-                    {selectedSignupIds.size > 0 && (
-                      <div className="flex items-center gap-1.5">
-                        <Form method="post">
-                          <input type="hidden" name="intent" value="admin_mark_attendance" />
-                          <input type="hidden" name="status" value="attended" />
-                          {[...selectedSignupIds].map((uid) => (
-                            <input key={uid} type="hidden" name="userId" value={uid} />
-                          ))}
-                          <button
-                            type="submit"
-                            className="rounded-lg bg-green-500/10 px-2.5 py-1.5 text-[13px] font-medium text-green-600 dark:text-green-400 hover:bg-green-500/20 transition-colors"
-                          >
-                            Attended
-                          </button>
-                        </Form>
-                        <Form method="post">
-                          <input type="hidden" name="intent" value="admin_mark_attendance" />
-                          <input type="hidden" name="status" value="late" />
-                          {[...selectedSignupIds].map((uid) => (
-                            <input key={uid} type="hidden" name="userId" value={uid} />
-                          ))}
-                          <button
-                            type="submit"
-                            className="rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[13px] font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors"
-                          >
-                            Late
-                          </button>
-                        </Form>
-                        <Form method="post">
-                          <input type="hidden" name="intent" value="admin_mark_attendance" />
-                          <input type="hidden" name="status" value="did_not_attend" />
-                          {[...selectedSignupIds].map((uid) => (
-                            <input key={uid} type="hidden" name="userId" value={uid} />
-                          ))}
-                          <button
-                            type="submit"
-                            className="rounded-lg bg-neutral-500/10 px-2.5 py-1.5 text-[13px] font-medium text-neutral-600 dark:text-neutral-400 hover:bg-neutral-500/20 transition-colors"
-                          >
-                            Did not attend
-                          </button>
-                        </Form>
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
@@ -716,21 +750,6 @@ export default function EventDetail() {
                         {(s.guest_count ?? 0) > 0 && (
                           <span className="inline-flex items-center rounded-full bg-neutral-100 dark:bg-neutral-600/60 px-2.5 py-0.5 text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
                             +{(s.guest_count ?? 0)} {(s.guest_count ?? 0) === 1 ? "guest" : "guests"}
-                          </span>
-                        )}
-                        {isAdmin && s.attendance_status === "late" && (
-                          <span className="inline-flex items-center rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[12px] font-medium text-amber-600 dark:text-amber-400">
-                            Late
-                          </span>
-                        )}
-                        {isAdmin && s.attendance_status === "attended" && (
-                          <span className="inline-flex items-center rounded-full bg-green-500/15 px-2.5 py-0.5 text-[12px] font-medium text-green-600 dark:text-green-400">
-                            Attended
-                          </span>
-                        )}
-                        {isAdmin && s.attendance_status === "did_not_attend" && (
-                          <span className="inline-flex items-center rounded-full bg-neutral-500/15 px-2.5 py-0.5 text-[12px] font-medium text-neutral-600 dark:text-neutral-400">
-                            Did not attend
                           </span>
                         )}
                       </span>

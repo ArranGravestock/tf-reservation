@@ -156,7 +156,7 @@ export async function action({ request }: Route.ActionArgs) {
       .map((id) => parseInt(String(id), 10))
       .filter((n) => !Number.isNaN(n));
     if (blocked === "1") {
-      const blockStmt = db.prepare("UPDATE users SET blocked_until = ? WHERE id = ?");
+      const blockStmt = db.prepare("UPDATE users SET blocked_until = ?, blocked_reason = 'admin' WHERE id = ?");
       const upcomingSignupsStmt = db.prepare(
         `SELECT s.id, e.event_date, e.time FROM event_signups s JOIN events e ON e.id = s.event_id WHERE s.user_id = ?`
       );
@@ -171,7 +171,7 @@ export async function action({ request }: Route.ActionArgs) {
         }
       }
     } else {
-      const unblockStmt = db.prepare("UPDATE users SET blocked_until = NULL WHERE id = ?");
+      const unblockStmt = db.prepare("UPDATE users SET blocked_until = NULL, blocked_reason = NULL WHERE id = ?");
       for (const targetUserId of userIds) {
         unblockStmt.run(targetUserId);
       }

@@ -1,7 +1,8 @@
 import { Link, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/notifications";
 import { requireVerifiedUser, isAdmin } from "~/lib/auth.server";
-import { getDb, getNoticesList, getNoticesForUser, type NoticeKind } from "~/lib/db.server";
+import { getDb, getNoticesList, getNoticesForUser, getCheckinStatesForUser, type NoticeKind } from "~/lib/db.server";
+import { CheckinQuickAction } from "~/components/EventCheckin";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Notifications – Terrible Football Liverpool" }];
@@ -32,7 +33,13 @@ export async function loader({ request }: Route.LoaderArgs) {
   const notices: ListedNotice[] = admin
     ? getNoticesList(db).map((n) => ({ ...n, read: null }))
     : getNoticesForUser(db, user.id, 200);
-  return { notices, isAdmin: admin };
+  // Live check-in state for "Check-in is open" notices (only for events this user signed up for).
+  const checkinStates = getCheckinStatesForUser(
+    db,
+    user.id,
+    notices.filter((n) => n.kind === "checkin" && n.event_id).map((n) => n.event_id!)
+  );
+  return { notices, isAdmin: admin, checkinStates };
 }
 
 function formatEventLabel(event_date: string, event_title: string | null) {
@@ -52,7 +59,7 @@ function formatCreatedAt(unixSeconds: number) {
 }
 
 export default function Notifications() {
-  const { notices, isAdmin } = useLoaderData<typeof loader>();
+  const { notices, isAdmin, checkinStates } = useLoaderData<typeof loader>();
   const markAll = useFetcher();
   const markingAll = markAll.state !== "idle";
   const hasUnread = !markingAll && notices.some((n) => n.read === false);
@@ -117,6 +124,10 @@ export default function Notifications() {
                         <span className="inline-flex items-center rounded-full bg-red-500/15 px-2 py-0.5 text-[12px] font-medium text-red-600 dark:text-red-400">
                           Cancelled
                         </span>
+                      ) : notice.kind === "checkin" ? (
+                        <span className="inline-flex items-center rounded-full bg-green-500/15 px-2 py-0.5 text-[12px] font-medium text-green-700 dark:text-green-300">
+                          Check-in
+                        </span>
                       ) : notice.kind === "message" ? (
                         <span className="inline-flex items-center rounded-full bg-violet-500/15 px-2 py-0.5 text-[12px] font-medium text-violet-700 dark:text-violet-300">
                           Message
@@ -158,6 +169,11 @@ export default function Notifications() {
                       {notice.message}
                     </p>
                   </Link>
+                  {notice.kind === "checkin" && notice.event_id && checkinStates[notice.event_id] && (
+                    <div className="mt-3">
+                      <CheckinQuickAction state={checkinStates[notice.event_id]} />
+                    </div>
+                  )}
                   <p className="mt-2 text-right text-[12px] text-neutral-500 dark:text-neutral-400">
                     Received: {formatCreatedAt(notice.created_at)}
                   </p>

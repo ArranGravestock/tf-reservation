@@ -28,6 +28,8 @@ type Props = {
     location?: string | null;
     description?: string | null;
     featured?: number;
+    location_lat?: number | null;
+    location_lng?: number | null;
   };
   extras?: Partial<EventExtras>;
   hostIds?: number[];
@@ -107,6 +109,11 @@ export function EventForm({
             placeholder={EVENT_DEFAULT_LOCATION}
             apiKey={googleMapsApiKey}
             inputClassName={eventInputClass}
+            defaultCoords={
+              event.location_lat != null && event.location_lng != null
+                ? { lat: event.location_lat, lng: event.location_lng }
+                : null
+            }
           />
           <p className="mt-1 text-[13px] text-neutral-500 dark:text-neutral-400">
             Shown under the date, and as the map at the bottom of the page.

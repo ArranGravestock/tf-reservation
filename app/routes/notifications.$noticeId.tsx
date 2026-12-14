@@ -1,7 +1,8 @@
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/notifications.$noticeId";
 import { requireVerifiedUser, isAdmin } from "~/lib/auth.server";
-import { getDb, getNoticeById, isNoticeForUser, markNoticeRead } from "~/lib/db.server";
+import { getDb, getNoticeById, isNoticeForUser, markNoticeRead, getCheckinStatesForUser } from "~/lib/db.server";
+import { CheckinQuickAction } from "~/components/EventCheckin";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Notification – Terrible Football Liverpool" }];
@@ -22,7 +23,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // Opening a notification marks it as read.
   if (addressedToUser) markNoticeRead(db, user.id, id);
-  return { notice };
+  const checkin =
+    notice.kind === "checkin" && notice.event_id
+      ? (getCheckinStatesForUser(db, user.id, [notice.event_id])[notice.event_id] ?? null)
+      : null;
+  return { notice, checkin };
 }
 
 function formatEventLabel(event_date: string, event_title: string | null) {
@@ -36,7 +41,7 @@ function formatEventLabel(event_date: string, event_title: string | null) {
 }
 
 export default function NotificationDetail() {
-  const { notice } = useLoaderData<typeof loader>();
+  const { notice, checkin } = useLoaderData<typeof loader>();
   const cancelled = notice.kind === "cancelled";
 
   return (
@@ -63,7 +68,7 @@ export default function NotificationDetail() {
           <p className="text-[13px] text-neutral-500 dark:text-neutral-400 mb-2">
             {notice.event_id && notice.event_date ? (
               <>
-                {cancelled ? "Cancelled event" : "Update for event"}:{" "}
+                {cancelled ? "Cancelled event" : notice.kind === "checkin" ? "Check-in for" : "Update for event"}:{" "}
                 <Link to={`/events/${notice.event_id}`} className="font-medium text-[#f56772] hover:underline">
                   {formatEventLabel(notice.event_date, notice.event_title)}
                 </Link>
@@ -75,6 +80,11 @@ export default function NotificationDetail() {
           <p className="text-[17px] text-neutral-900 dark:text-white leading-relaxed whitespace-pre-wrap">
             {notice.message}
           </p>
+          {checkin && (
+            <div className="mt-4 pt-4 border-t border-neutral-200/80 dark:border-neutral-700/60">
+              <CheckinQuickAction state={checkin} />
+            </div>
+          )}
         </div>
       </div>
     </main>

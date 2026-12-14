@@ -19,6 +19,8 @@ import {
   getRegularEventTemplate,
   setRegularEventTemplate,
   deleteUnusedImages,
+  getCheckinRadius,
+  setCheckinRadius,
 } from "~/lib/db.server";
 import { parseEventExtrasWithImage } from "~/lib/eventForm.server";
 import type { RecurringDay } from "~/lib/db.server";
@@ -47,12 +49,20 @@ function todayIso() {
 export async function loader({ request }: Route.LoaderArgs) {
   await requireAdmin(request);
   const db = getDb();
-  return { autoCreate: getAutoCreateSettings(db), template: getRegularEventTemplate(db) };
+  return { autoCreate: getAutoCreateSettings(db), template: getRegularEventTemplate(db), checkinRadius: getCheckinRadius(db) };
 }
 
 export async function action({ request }: Route.ActionArgs) {
   await requireAdmin(request);
   const formData = await request.formData();
+  if (formData.get("intent") === "checkin_radius") {
+    const metres = parseInt(String(formData.get("radius") ?? ""), 10);
+    if (!Number.isFinite(metres) || metres < 25 || metres > 5000) {
+      return { radiusError: "Enter a distance between 25 and 5000 metres." };
+    }
+    setCheckinRadius(getDb(), metres);
+    return { radiusSaved: true };
+  }
   if (formData.get("intent") === "template") {
     const db = getDb();
     const { extras, error } = await parseEventExtrasWithImage(
@@ -88,7 +98,7 @@ function formatDate(dateStr: string) {
 }
 
 export default function AdminConfiguration({ loaderData }: Route.ComponentProps) {
-  const { autoCreate, template } = loaderData;
+  const { autoCreate, template, checkinRadius } = loaderData;
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const savingTemplate = navigation.state === "submitting" && navigation.formData?.get("intent") === "template";
@@ -162,6 +172,30 @@ export default function AdminConfiguration({ loaderData }: Route.ComponentProps)
             );
           })}
         </div>
+
+        <h2 className="text-[22px] font-semibold text-neutral-900 dark:text-white mt-12 mb-2">Check-in</h2>
+        <p className="text-[15px] text-neutral-500 dark:text-neutral-400 mb-4">
+          How close players must be to the event to check in with their phone&apos;s location.
+        </p>
+        <Form
+          method="post"
+          className="flex flex-wrap items-end gap-3 rounded-2xl bg-white dark:bg-neutral-800/80 p-5 border border-neutral-200/60 dark:border-neutral-700/60"
+        >
+          <input type="hidden" name="intent" value="checkin_radius" />
+          <label className="flex-1 min-w-[180px]">
+            <span className={TEMPLATE_LABEL}>Check-in distance (metres)</span>
+            <input type="number" name="radius" min={25} max={5000} step={5} defaultValue={checkinRadius} required className={TEMPLATE_INPUT} />
+          </label>
+          <button type="submit" className="rounded-xl bg-[#f56772] px-4 py-2.5 text-[15px] font-medium text-white hover:opacity-90">
+            Save
+          </button>
+          {actionData && "radiusError" in actionData && (
+            <p role="alert" className="w-full text-[14px] text-red-600 dark:text-red-400">{actionData.radiusError}</p>
+          )}
+          {actionData && "radiusSaved" in actionData && (
+            <p role="status" className="w-full text-[14px] text-green-700 dark:text-green-400">Saved.</p>
+          )}
+        </Form>
 
         <h2 id="regular-template" className="text-[22px] font-semibold text-neutral-900 dark:text-white mt-12 mb-2">
           Regular event page

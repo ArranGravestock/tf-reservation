@@ -14,7 +14,7 @@ import {
 
 import type { Route } from "./+types/root";
 import { getUser } from "~/lib/auth.server";
-import { getDb, getNoticesForUser, getLateWarningForUser } from "~/lib/db.server";
+import { getDb, getNoticesForUser, getLateWarningForUser, getCheckinStatesForUser } from "~/lib/db.server";
 import { NotificationPanel, type PanelNotice } from "~/components/NotificationPanel";
 import "./app.css";
 
@@ -33,8 +33,17 @@ export const links: Route.LinksFunction = () => [
 
 export async function loader({ request }: { request: Request }) {
   const user = await getUser(request);
+  const rawNotices = user ? getNoticesForUser(getDb(), user.id) : [];
+  // Live check-in state for "Check-in is open" notices, so they can offer a check-in button.
+  const checkinStates = user
+    ? getCheckinStatesForUser(
+        getDb(),
+        user.id,
+        rawNotices.filter((n) => n.kind === "checkin" && n.event_id).map((n) => n.event_id!)
+      )
+    : {};
   const notices: PanelNotice[] = user
-    ? getNoticesForUser(getDb(), user.id).map((n) => ({
+    ? rawNotices.map((n) => ({
         id: n.id,
         event_id: n.event_id,
         kind: n.kind,
@@ -44,6 +53,7 @@ export async function loader({ request }: { request: Request }) {
         event_title: n.event_title,
         created_at: n.created_at,
         read: n.read,
+        checkin: n.kind === "checkin" && n.event_id ? (checkinStates[n.event_id] ?? null) : null,
       }))
     : [];
   const lateWarning = user ? getLateWarningForUser(getDb(), user.id) : null;

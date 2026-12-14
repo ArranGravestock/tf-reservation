@@ -3,7 +3,7 @@ import { EventForm } from "~/components/EventForm";
 import type { Route } from "./+types/events.create";
 import { requireAdmin } from "~/lib/auth.server";
 import { getDb, createCustomEvent, getHostCandidates, setEventHosts, deleteUnusedImages } from "~/lib/db.server";
-import { parseEventExtrasWithImage, parseHostIds } from "~/lib/eventForm.server";
+import { parseEventExtrasWithImage, parseHostIds, parseLocationCoords } from "~/lib/eventForm.server";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Create event – Terrible Football Liverpool" }];
@@ -41,6 +41,7 @@ export async function action({ request }: Route.ActionArgs) {
       location: typeof location === "string" && location.trim() ? location.trim() : null,
       time: typeof time === "string" && time.trim() ? time.trim() : null,
       extras,
+      coords: parseLocationCoords(formData),
       featured: formData.get("featured") === "on",
     });
     setEventHosts(db, event.id, parseHostIds(formData));
