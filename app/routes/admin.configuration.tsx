@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Form, useActionData, useNavigation } from "react-router";
 import { useFetcher } from "react-router";
 import { MarkdownEditor } from "~/components/MarkdownEditor";
+import { HostPicker } from "~/components/HostPicker";
 import {
   DonationField,
   FeatureImageField,
@@ -21,8 +22,11 @@ import {
   deleteUnusedImages,
   getCheckinRadius,
   setCheckinRadius,
+  getHostCandidates,
+  getRecurringHostConfig,
+  setRecurringHosts,
 } from "~/lib/db.server";
-import { parseEventExtrasWithImage } from "~/lib/eventForm.server";
+import { parseEventExtrasWithImage, parseHostIds } from "~/lib/eventForm.server";
 import type { RecurringDay } from "~/lib/db.server";
 
 // Duplicated (not imported) so this component doesn't pull the server-only
@@ -49,7 +53,13 @@ function todayIso() {
 export async function loader({ request }: Route.LoaderArgs) {
   await requireAdmin(request);
   const db = getDb();
-  return { autoCreate: getAutoCreateSettings(db), template: getRegularEventTemplate(db), checkinRadius: getCheckinRadius(db) };
+  return {
+    autoCreate: getAutoCreateSettings(db),
+    template: getRegularEventTemplate(db),
+    checkinRadius: getCheckinRadius(db),
+    recurringHosts: getRecurringHostConfig(db),
+    hostCandidates: getHostCandidates(db),
+  };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -62,6 +72,14 @@ export async function action({ request }: Route.ActionArgs) {
     }
     setCheckinRadius(getDb(), metres);
     return { radiusSaved: true };
+  }
+  if (formData.get("intent") === "recurring_hosts") {
+    const db = getDb();
+    const day = String(formData.get("day") ?? "");
+    const cfg = getRecurringHostConfig(db).find((d) => d.day === day);
+    if (!cfg) return null;
+    const updated = setRecurringHosts(db, cfg.day, parseHostIds(formData), formData.get("apply_to_upcoming") === "on");
+    return { hostsSaved: cfg.day, hostsUpdated: updated };
   }
   if (formData.get("intent") === "template") {
     const db = getDb();
@@ -98,7 +116,7 @@ function formatDate(dateStr: string) {
 }
 
 export default function AdminConfiguration({ loaderData }: Route.ComponentProps) {
-  const { autoCreate, template, checkinRadius } = loaderData;
+  const { autoCreate, template, checkinRadius, recurringHosts, hostCandidates } = loaderData;
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const savingTemplate = navigation.state === "submitting" && navigation.formData?.get("intent") === "template";
@@ -169,6 +187,66 @@ export default function AdminConfiguration({ loaderData }: Route.ComponentProps)
                   />
                 </button>
               </div>
+            );
+          })}
+        </div>
+
+        <h2 id="regular-hosts" className="text-[22px] font-semibold text-neutral-900 dark:text-white mt-12 mb-2">
+          Regular event hosts
+        </h2>
+        <p className="text-[15px] text-neutral-500 dark:text-neutral-400 mb-4">
+          Permanent hosts for each regular day. They&apos;re added to every new event on that day, and you can
+          still change the hosts of any single event when editing it.
+        </p>
+        <div className="space-y-4">
+          {recurringHosts.map((cfg) => {
+            const saved = actionData && "hostsSaved" in actionData && actionData.hostsSaved === cfg.day;
+            return (
+              <Form
+                key={cfg.day}
+                method="post"
+                className="space-y-3 rounded-2xl bg-white dark:bg-neutral-800/80 p-5 border border-neutral-200/60 dark:border-neutral-700/60"
+              >
+                <input type="hidden" name="intent" value="recurring_hosts" />
+                <input type="hidden" name="day" value={cfg.day} />
+                <label htmlFor={`hosts-${cfg.day}`} className={TEMPLATE_LABEL}>
+                  {cfg.name} hosts
+                </label>
+                <HostPicker
+                  // Remount after a save so the picker shows what was stored.
+                  key={cfg.hostIds.join(",")}
+                  id={`hosts-${cfg.day}`}
+                  name="host_ids"
+                  options={hostCandidates}
+                  defaultSelectedIds={cfg.hostIds}
+                />
+                <label className="flex items-start gap-2.5 text-[14px] text-neutral-700 dark:text-neutral-300">
+                  <input
+                    type="checkbox"
+                    name="apply_to_upcoming"
+                    defaultChecked
+                    className="mt-0.5 rounded border-neutral-300 dark:border-neutral-600 text-[#f56772] focus:ring-[#f56772]"
+                  />
+                  <span>
+                    Also update upcoming {cfg.name} events
+                    <span className="block text-[13px] text-neutral-500 dark:text-neutral-400">
+                      Adds and removes the hosts you changed. Hosts added to a single event by hand stay.
+                    </span>
+                  </span>
+                </label>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button type="submit" className="rounded-xl bg-[#f56772] px-4 py-2.5 text-[15px] font-medium text-white hover:opacity-90">
+                    Save {cfg.name} hosts
+                  </button>
+                  {saved && (
+                    <p role="status" className="text-[14px] text-green-700 dark:text-green-400">
+                      Saved.
+                      {actionData.hostsUpdated > 0 &&
+                        ` Updated ${actionData.hostsUpdated} upcoming ${actionData.hostsUpdated === 1 ? "event" : "events"}.`}
+                    </p>
+                  )}
+                </div>
+              </Form>
             );
           })}
         </div>

@@ -46,6 +46,13 @@ function createDb(): Database.Database {
       PRIMARY KEY (event_id, user_id)
     );
 
+    -- Permanent hosts per regular weekday: copied onto each new event of that day.
+    CREATE TABLE IF NOT EXISTS recurring_hosts (
+      day TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY (day, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS notices (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
@@ -422,6 +429,37 @@ function createDb(): Database.Database {
     })();
   }
 
+  // One-time: two usernames used to host every event implicitly (and couldn't
+  // be removed). Write them onto every existing event as ordinary hosts, and make
+  // them the permanent hosts of each regular weekday, so nothing changes until
+  // an admin edits it.
+  const hostsMaterialized = db.prepare("SELECT 1 FROM app_settings WHERE key = 'hosts_materialized'").get();
+  if (!hostsMaterialized) {
+    db.transaction(() => {
+      const legacy = db
+        .prepare(
+          `SELECT id, LOWER(username) AS uname FROM users
+           WHERE LOWER(username) IN (${LEGACY_DEFAULT_HOST_USERNAMES.map(() => "LOWER(?)").join(", ")})`
+        )
+        .all(...LEGACY_DEFAULT_HOST_USERNAMES) as { id: number; uname: string }[];
+      const order = LEGACY_DEFAULT_HOST_USERNAMES.map((u) => u.toLowerCase());
+      legacy.sort((a, b) => order.indexOf(a.uname) - order.indexOf(b.uname));
+      // Keep any hosts an event already had, after the legacy hosts.
+      const events = db.prepare("SELECT id FROM events").all() as { id: number }[];
+      const existingHosts = db.prepare("SELECT user_id FROM event_hosts WHERE event_id = ? ORDER BY rowid");
+      const del = db.prepare("DELETE FROM event_hosts WHERE event_id = ?");
+      const ins = db.prepare("INSERT OR IGNORE INTO event_hosts (event_id, user_id) VALUES (?, ?)");
+      for (const e of events) {
+        const others = (existingHosts.all(e.id) as { user_id: number }[]).map((r) => r.user_id);
+        del.run(e.id);
+        for (const uid of [...legacy.map((u) => u.id), ...others]) ins.run(e.id, uid);
+      }
+      const insRecurring = db.prepare("INSERT OR IGNORE INTO recurring_hosts (day, user_id) VALUES (?, ?)");
+      for (const cfg of RECURRING_EVENT_DAYS) for (const u of legacy) insRecurring.run(cfg.label, u.id);
+      db.prepare("INSERT INTO app_settings (key, value) VALUES ('hosts_materialized', '1')").run();
+    })();
+  }
+
   return db;
 }
 
@@ -504,6 +542,7 @@ export function deleteUserAccount(db: Database.Database, userId: number): void {
   const run = db.transaction((uid: number) => {
     db.prepare("DELETE FROM event_signups WHERE user_id = ?").run(uid);
     db.prepare("DELETE FROM event_hosts WHERE user_id = ?").run(uid);
+    db.prepare("DELETE FROM recurring_hosts WHERE user_id = ?").run(uid);
     db.prepare("DELETE FROM notice_reads WHERE user_id = ?").run(uid);
     db.prepare("DELETE FROM notice_recipients WHERE user_id = ?").run(uid);
     db.prepare("UPDATE notices SET created_by = NULL WHERE created_by = ?").run(uid);
@@ -907,6 +946,7 @@ export function ensureRecurringEvents(db: Database.Database, count = 12) {
     `INSERT INTO events (event_date, time, content, social_links, whatsapp_link, whatsapp_note, donation_link, donation_label, show_banner, feature_image_id, feature_image_crop)
      VALUES (@event_date, @time, @content, @social_links, @whatsapp_link, @whatsapp_note, @donation_link, @donation_label, @show_banner, @feature_image_id, @feature_image_crop)`
   );
+  const addHost = db.prepare("INSERT OR IGNORE INTO event_hosts (event_id, user_id) VALUES (?, ?)");
   let templateRow: ReturnType<typeof extrasToRow> | null = null;
   for (const cfg of RECURRING_EVENT_DAYS) {
     const enabled = isAutoCreateEnabled(db, cfg.label);
@@ -916,7 +956,8 @@ export function ensureRecurringEvents(db: Database.Database, count = 12) {
       if (!enabled && (pausedFrom === null || date >= pausedFrom)) continue;
       if (existing.get(date)) continue;
       templateRow ??= extrasToRow(getRegularEventTemplate(db));
-      insert.run({ ...templateRow, event_date: date, time: cfg.time });
+      const created = insert.run({ ...templateRow, event_date: date, time: cfg.time });
+      for (const uid of getRecurringHostIds(db, cfg.label)) addHost.run(created.lastInsertRowid, uid);
     }
   }
 }
@@ -1094,8 +1135,11 @@ export function deleteUnusedImages(db: Database.Database): void {
   ).run(templateImage);
 }
 
-/** Usernames that host every event by default (case-insensitive). */
-export const DEFAULT_HOST_USERNAMES = ["ArranGravestock", "Joel_Okoro"];
+/**
+ * Usernames that used to host every event implicitly. Only used by the one-time
+ * `hosts_materialized` migration, which turned them into ordinary hosts.
+ */
+const LEGACY_DEFAULT_HOST_USERNAMES = ["ArranGravestock", "Joel_Okoro"];
 
 export type HostUser = {
   id: number;
@@ -1105,65 +1149,113 @@ export type HostUser = {
   profile_emoji: string | null;
 };
 
-/**
- * Hosts for an event: the default host users plus any admins who added
- * themselves via `event_hosts`. Default hosts are listed first, in order.
- */
+/** Hosts of an event, in the order they were chosen. */
 export function getEventHosts(db: Database.Database, eventId: number): HostUser[] {
-  const defaultPlaceholders = DEFAULT_HOST_USERNAMES.map(() => "LOWER(?)").join(", ");
-  const rows = db
+  return db
     .prepare(
-      `SELECT id, username, first_name, last_name, profile_emoji FROM users
-       WHERE LOWER(username) IN (${defaultPlaceholders})
-          OR id IN (SELECT user_id FROM event_hosts WHERE event_id = ?)`
+      `SELECT u.id, u.username, u.first_name, u.last_name, u.profile_emoji
+       FROM event_hosts h JOIN users u ON u.id = h.user_id
+       WHERE h.event_id = ?
+       ORDER BY h.rowid`
     )
-    .all(...DEFAULT_HOST_USERNAMES, eventId) as HostUser[];
-  const defaultOrder = DEFAULT_HOST_USERNAMES.map((u) => u.toLowerCase());
-  return rows.sort((a, b) => {
-    const ai = defaultOrder.indexOf(a.username.toLowerCase());
-    const bi = defaultOrder.indexOf(b.username.toLowerCase());
-    const ar = ai === -1 ? defaultOrder.length : ai;
-    const br = bi === -1 ? defaultOrder.length : bi;
-    if (ar !== br) return ar - br;
-    return a.username.localeCompare(b.username);
-  });
+    .all(eventId) as HostUser[];
 }
 
-export type HostCandidate = HostUser & { is_admin: number; is_default_host: boolean };
+export type HostCandidate = HostUser & { is_admin: number };
 
 /** Every user who could host an event, admins first, then alphabetically by name. */
 export function getHostCandidates(db: Database.Database): HostCandidate[] {
-  const defaults = new Set(DEFAULT_HOST_USERNAMES.map((u) => u.toLowerCase()));
-  const rows = db
+  return db
     .prepare(
       `SELECT id, username, first_name, last_name, profile_emoji, is_admin FROM users
        WHERE scheduled_deletion_at IS NULL
        ORDER BY is_admin DESC,
          LOWER(COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username))`
     )
-    .all() as (HostUser & { is_admin: number })[];
-  return rows.map((r) => ({ ...r, is_default_host: defaults.has(r.username.toLowerCase()) }));
+    .all() as HostCandidate[];
 }
 
-/**
- * Replace an event's chosen hosts. Default hosts are always included by
- * getEventHosts, so they're skipped here; unknown user ids are ignored.
- */
+/** Replace an event's hosts, keeping the given order. Unknown user ids are ignored. */
 export function setEventHosts(db: Database.Database, eventId: number, userIds: number[]): void {
-  const defaults = new Set(DEFAULT_HOST_USERNAMES.map((u) => u.toLowerCase()));
-  const lookup = db.prepare("SELECT username FROM users WHERE id = ?");
+  const exists = db.prepare("SELECT 1 FROM users WHERE id = ?");
   const insert = db.prepare("INSERT OR IGNORE INTO event_hosts (event_id, user_id) VALUES (?, ?)");
   db.transaction(() => {
     db.prepare("DELETE FROM event_hosts WHERE event_id = ?").run(eventId);
     for (const uid of new Set(userIds)) {
-      const row = lookup.get(uid) as { username: string } | undefined;
-      if (!row || defaults.has(row.username.toLowerCase())) continue;
-      insert.run(eventId, uid);
+      if (exists.get(uid)) insert.run(eventId, uid);
     }
   })();
 }
 
-/** True if the user is a host of the event (default host or added themselves). */
+/** Permanent hosts of a regular weekday, in the order they were chosen. */
+export function getRecurringHostIds(db: Database.Database, day: RecurringDay): number[] {
+  return (
+    db
+      .prepare(
+        `SELECT r.user_id FROM recurring_hosts r JOIN users u ON u.id = r.user_id
+         WHERE r.day = ? ORDER BY r.rowid`
+      )
+      .all(day) as { user_id: number }[]
+  ).map((r) => r.user_id);
+}
+
+/** The regular weekdays that generate events, with their permanent hosts (admin configuration). */
+export function getRecurringHostConfig(db: Database.Database): { day: RecurringDay; name: string; hostIds: number[] }[] {
+  return RECURRING_EVENT_DAYS.map((cfg) => ({
+    day: cfg.label,
+    name: ALL_WEEKDAYS.find((d) => d.label === cfg.label)!.name,
+    hostIds: getRecurringHostIds(db, cfg.label),
+  }));
+}
+
+/**
+ * Set a regular weekday's permanent hosts. With `applyToUpcoming`, upcoming
+ * (not cancelled) events on that weekday get the change too: hosts removed from
+ * the list are removed, new ones added, and hosts added to a single event by
+ * hand are left alone. Returns how many events changed.
+ */
+export function setRecurringHosts(
+  db: Database.Database,
+  day: RecurringDay,
+  userIds: number[],
+  applyToUpcoming: boolean
+): number {
+  const weekday = ALL_WEEKDAYS.find((d) => d.label === day)?.day;
+  if (weekday === undefined) return 0;
+  const exists = db.prepare("SELECT 1 FROM users WHERE id = ?");
+  const next = [...new Set(userIds)].filter((uid) => exists.get(uid));
+  return db.transaction(() => {
+    const previous = getRecurringHostIds(db, day);
+    db.prepare("DELETE FROM recurring_hosts WHERE day = ?").run(day);
+    const ins = db.prepare("INSERT OR IGNORE INTO recurring_hosts (day, user_id) VALUES (?, ?)");
+    for (const uid of next) ins.run(day, uid);
+    if (!applyToUpcoming) return 0;
+
+    const removed = previous.filter((uid) => !next.includes(uid));
+    const added = next.filter((uid) => !previous.includes(uid));
+    if (removed.length === 0 && added.length === 0) return 0;
+    const today = new Date().toISOString().slice(0, 10);
+    const events = db
+      .prepare(
+        `SELECT id FROM events
+         WHERE custom = 0 AND COALESCE(cancelled, 0) = 0 AND event_date >= ?
+           AND CAST(strftime('%w', event_date) AS INTEGER) = ?`
+      )
+      .all(today, weekday) as { id: number }[];
+    const del = db.prepare("DELETE FROM event_hosts WHERE event_id = ? AND user_id = ?");
+    const add = db.prepare("INSERT OR IGNORE INTO event_hosts (event_id, user_id) VALUES (?, ?)");
+    let changed = 0;
+    for (const e of events) {
+      let n = 0;
+      for (const uid of removed) n += del.run(e.id, uid).changes;
+      for (const uid of added) n += add.run(e.id, uid).changes;
+      if (n) changed++;
+    }
+    return changed;
+  })();
+}
+
+/** True if the user is a host of the event. */
 export function isEventHost(db: Database.Database, eventId: number, userId: number): boolean {
   return getEventHosts(db, eventId).some((h) => h.id === userId);
 }

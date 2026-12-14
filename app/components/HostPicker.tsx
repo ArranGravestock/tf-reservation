@@ -8,7 +8,6 @@ export type HostOption = {
   last_name: string | null;
   profile_emoji: string | null;
   is_admin: number;
-  is_default_host: boolean;
 };
 
 type Props = {
@@ -24,10 +23,7 @@ function displayName(o: HostOption) {
   return [o.first_name, o.last_name].filter((p) => p?.trim()).join(" ") || o.username;
 }
 
-/**
- * Searchable multi-select of users for an event's hosts. Default hosts are
- * shown as fixed chips (they host every event); admins are listed first.
- */
+/** Searchable multi-select of users for an event's hosts; admins are listed first. */
 export function HostPicker({ id, name, options, defaultSelectedIds = [] }: Props) {
   const [selected, setSelected] = useState<number[]>(defaultSelectedIds);
   const [query, setQuery] = useState("");
@@ -37,14 +33,12 @@ export function HostPicker({ id, name, options, defaultSelectedIds = [] }: Props
   const listRef = useRef<HTMLUListElement>(null);
 
   const byId = useMemo(() => new Map(options.map((o) => [o.id, o])), [options]);
-  const fixed = options.filter((o) => o.is_default_host);
-  const chosen = selected.map((sid) => byId.get(sid)).filter((o): o is HostOption => !!o && !o.is_default_host);
+  const chosen = selected.map((sid) => byId.get(sid)).filter((o): o is HostOption => !!o);
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
     return options.filter(
       (o) =>
-        !o.is_default_host &&
         !selected.includes(o.id) &&
         (!q || displayName(o).toLowerCase().includes(q) || o.username.toLowerCase().includes(q))
     );
@@ -88,37 +82,25 @@ export function HostPicker({ id, name, options, defaultSelectedIds = [] }: Props
   const firstMemberIndex = matches.findIndex((o) => !o.is_admin);
   const hasAdmins = matches.some((o) => o.is_admin);
 
-  const chip = (o: HostOption, locked: boolean) => (
+  const chip = (o: HostOption) => (
     <span
       key={o.id}
-      className={`inline-flex items-center gap-1.5 rounded-full py-1 pl-1.5 text-[14px] ${
-        locked
-          ? "pr-3 bg-neutral-100 dark:bg-neutral-700/60 text-neutral-600 dark:text-neutral-300"
-          : "pr-1 bg-[#f56772]/10 dark:bg-[#f56772]/20 text-neutral-900 dark:text-white"
-      }`}
-      title={locked ? "Default host — hosts every event" : undefined}
+      className="inline-flex items-center gap-1.5 rounded-full py-1 pl-1.5 pr-1 text-[14px] bg-[#f56772]/10 dark:bg-[#f56772]/20 text-neutral-900 dark:text-white"
     >
       <span className="grid h-6 w-6 place-items-center rounded-full bg-white dark:bg-neutral-800 text-[13px] leading-none">
         {o.profile_emoji || DEFAULT_PROFILE_EMOJI}
       </span>
       {displayName(o)}
-      {locked ? (
-        <svg className="w-3.5 h-3.5 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-label="Default host">
-          <rect x="5" y="11" width="14" height="9" rx="2" />
-          <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+      <button
+        type="button"
+        onClick={() => remove(o.id)}
+        aria-label={`Remove ${displayName(o)}`}
+        className="grid h-6 w-6 place-items-center rounded-full text-neutral-500 hover:bg-[#f56772]/20 hover:text-neutral-900 dark:hover:text-white"
+      >
+        <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5} aria-hidden="true">
+          <path strokeLinecap="round" d="M6 6l12 12M18 6L6 18" />
         </svg>
-      ) : (
-        <button
-          type="button"
-          onClick={() => remove(o.id)}
-          aria-label={`Remove ${displayName(o)}`}
-          className="grid h-6 w-6 place-items-center rounded-full text-neutral-500 hover:bg-[#f56772]/20 hover:text-neutral-900 dark:hover:text-white"
-        >
-          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5} aria-hidden="true">
-            <path strokeLinecap="round" d="M6 6l12 12M18 6L6 18" />
-          </svg>
-        </button>
-      )}
+      </button>
     </span>
   );
 
@@ -131,8 +113,7 @@ export function HostPicker({ id, name, options, defaultSelectedIds = [] }: Props
         className="flex flex-wrap items-center gap-1.5 rounded-xl border border-neutral-200 dark:border-neutral-600 bg-white dark:bg-neutral-700 px-2 py-1.5 focus-within:ring-2 focus-within:ring-[#f56772] cursor-text"
         onClick={() => inputRef.current?.focus()}
       >
-        {fixed.map((o) => chip(o, true))}
-        {chosen.map((o) => chip(o, false))}
+        {chosen.map((o) => chip(o))}
         <input
           ref={inputRef}
           id={id}
