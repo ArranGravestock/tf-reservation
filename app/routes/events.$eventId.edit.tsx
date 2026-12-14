@@ -1,12 +1,10 @@
 import { useState } from "react";
-import { Form, Link, redirect, useLoaderData } from "react-router";
+import { Form, Link, redirect, useActionData, useLoaderData } from "react-router";
 import type { Route } from "./+types/events.$eventId.edit";
 import { requireAdmin } from "~/lib/auth.server";
-import { getDb, cancelEvent, updateEvent, getEventHosts, setEventHost, type Event } from "~/lib/db.server";
-
-const DEFAULT_TITLE = "Terrible Football Liverpool";
-const DEFAULT_LOCATION = "Wavertree Botanic Gardens, Edge Lane, Innovation Boulevard, Liverpool";
-const DEFAULT_TIME = "10:30am";
+import { EventForm } from "~/components/EventForm";
+import { getDb, cancelEvent, updateEvent, getEventHosts, getHostCandidates, setEventHosts, eventExtras, deleteUnusedImages, type Event } from "~/lib/db.server";
+import { parseEventExtrasWithImage, parseHostIds } from "~/lib/eventForm.server";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Edit event – Terrible Football Liverpool" }];
@@ -14,12 +12,12 @@ export function meta({}: Route.MetaArgs) {
 
 function loadEvent(id: number) {
   return getDb()
-    .prepare("SELECT id, event_date, created_at, title, description, location, time, cancelled, custom, content FROM events WHERE id = ?")
+    .prepare("SELECT * FROM events WHERE id = ?")
     .get(id) as Event | undefined;
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
-  const admin = await requireAdmin(request);
+  await requireAdmin(request);
   const id = parseInt(params.eventId, 10);
   if (Number.isNaN(id)) throw new Response("Not found", { status: 404 });
   const event = loadEvent(id);
@@ -27,11 +25,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Cancelled events are read-only.
   if (event.cancelled) throw redirect(`/events/${id}`);
   const db = getDb();
-  const userIsHost = getEventHosts(db, id).some((h) => h.id === admin.id);
+  const hostIds = getEventHosts(db, id).map((h) => h.id);
+  const hostCandidates = getHostCandidates(db);
   const { c: signupCount } = db
     .prepare("SELECT COUNT(*) AS c FROM event_signups WHERE event_id = ?")
     .get(id) as { c: number };
-  return { event, userIsHost, signupCount };
+  return { event, extras: eventExtras(event), hostIds, hostCandidates, signupCount, googleMapsApiKey: process.env.GOOGLE_MAPS_API_KEY?.trim() || null };
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
@@ -61,16 +60,19 @@ export async function action({ request, params }: Route.ActionArgs) {
     return typeof v === "string" ? v.trim() || null : null;
   };
   const eventDate = text("event_date");
+  const { extras, error } = await parseEventExtrasWithImage(formData, db, event.feature_image_id ?? null);
+  if (error) return { error };
   updateEvent(db, id, {
     ...(eventDate && { event_date: eventDate }),
     title: text("title"),
     description: text("description"),
     location: text("location"),
     time: text("time"),
-    content: text("content"),
+    featured: formData.get("featured") === "on",
+    extras,
   });
-  // Admins can add/remove themselves as a host of this event.
-  setEventHost(db, id, admin.id, formData.get("host_self") === "on");
+  setEventHosts(db, id, parseHostIds(formData));
+  deleteUnusedImages(db); // e.g. the image this one replaced
   return redirect(`/events/${id}`);
 }
 
@@ -79,7 +81,8 @@ const inputClass =
 const labelClass = "block text-[13px] font-medium text-neutral-600 dark:text-neutral-400 mb-1.5";
 
 export default function EditEvent() {
-  const { event, userIsHost, signupCount } = useLoaderData<typeof loader>();
+  const { event, extras, hostIds, hostCandidates, signupCount, googleMapsApiKey } = useLoaderData<typeof loader>();
+  const actionData = useActionData<typeof action>();
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
 
   return (
@@ -90,78 +93,17 @@ export default function EditEvent() {
         </Link>
         <h1 className="text-[28px] font-semibold text-neutral-900 dark:text-white mb-6">Edit event</h1>
 
-        <Form
-          method="post"
-          className="space-y-4 rounded-2xl bg-white dark:bg-neutral-800/80 p-5 border border-neutral-200/60 dark:border-neutral-700/60 mb-6"
-        >
-          <input type="hidden" name="intent" value="edit" />
-          <div>
-            <label htmlFor="title" className={labelClass}>Title</label>
-            <input id="title" type="text" name="title" defaultValue={event.title ?? ""} placeholder={DEFAULT_TITLE} className={inputClass} />
-          </div>
-          <div className="flex flex-wrap gap-3">
-            <div className="flex-1 min-w-[140px]">
-              <label htmlFor="event_date" className={labelClass}>Date</label>
-              <input id="event_date" type="date" name="event_date" defaultValue={event.event_date} required className={inputClass} />
-            </div>
-            <div className="flex-1 min-w-[100px]">
-              <label htmlFor="time" className={labelClass}>Time</label>
-              <input id="time" type="text" name="time" defaultValue={event.time ?? ""} placeholder={DEFAULT_TIME} className={inputClass} />
-            </div>
-          </div>
-          <div>
-            <label htmlFor="location" className={labelClass}>Location</label>
-            <input id="location" type="text" name="location" defaultValue={event.location ?? ""} placeholder={DEFAULT_LOCATION} className={inputClass} />
-          </div>
-          <div>
-            <label htmlFor="description" className={labelClass}>Description</label>
-            <input
-              id="description"
-              type="text"
-              name="description"
-              defaultValue={event.description ?? ""}
-              placeholder="Optional"
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label htmlFor="content" className={labelClass}>Content</label>
-            <textarea
-              id="content"
-              name="content"
-              defaultValue={event.content ?? ""}
-              placeholder="Optional"
-              rows={8}
-              className={`${inputClass} resize-y min-h-[160px]`}
-            />
-            <p className="mt-1.5 text-[13px] text-neutral-500 dark:text-neutral-400">
-              Markdown supported — **bold**, _italic_, lists, links, etc.
-            </p>
-          </div>
-          <label className="flex items-center gap-2.5 text-[15px] text-neutral-700 dark:text-neutral-300 py-1">
-            <input
-              type="checkbox"
-              name="host_self"
-              defaultChecked={userIsHost}
-              className="rounded border-neutral-300 dark:border-neutral-600 text-[#f56772] focus:ring-[#f56772]"
-            />
-            I&apos;m hosting this event
-          </label>
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <button
-              type="submit"
-              className="rounded-xl bg-[#f56772] px-4 py-2.5 text-[15px] font-medium text-white hover:opacity-90"
-            >
-              Save changes
-            </button>
-            <Link
-              to={`/events/${event.id}`}
-              className="rounded-xl border border-neutral-300 dark:border-neutral-600 px-4 py-2.5 text-[15px] font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-700/50 transition-colors"
-            >
-              Discard
-            </Link>
-          </div>
-        </Form>
+        <EventForm
+          event={event}
+          extras={extras}
+          hostIds={hostIds}
+          hostCandidates={hostCandidates}
+          googleMapsApiKey={googleMapsApiKey}
+          error={actionData?.error}
+          hidden={{ intent: "edit" }}
+          submitLabel="Save changes"
+          cancelHref={`/events/${event.id}`}
+        />
 
         <section className="rounded-2xl border border-red-300/80 dark:border-red-500/40 p-5">
           <h2 className="text-[17px] font-semibold text-neutral-900 dark:text-white mb-1">Cancel event</h2>

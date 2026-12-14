@@ -31,6 +31,8 @@ export default [
   route("notices", "routes/notices-redirect.tsx", { id: "notices-redirect-index" }),
   route("late-warning/dismiss", "routes/late-warning.dismiss.tsx"),
   route("faq", "routes/faq.tsx"),
+  route("api/markdown-preview", "routes/api.markdown-preview.tsx"),
+  route("images/:imageId", "routes/images.$imageId.tsx"),
   route("events", "routes/events.tsx", [
     index("routes/events._index.tsx"),
     route("create", "routes/events.create.tsx"),

@@ -5,6 +5,8 @@ import { requireVerifiedUser, isAdmin } from "~/lib/auth.server";
 import { getDb, ensureSaturdayEvents, isEventEnded, isEventStarted, isUserBlocked, type Event } from "~/lib/db.server";
 import { DEFAULT_PROFILE_EMOJI } from "~/lib/emoji";
 import { SessionImage } from "~/components/SessionImage";
+import { imageUrl, parseCrop } from "~/lib/eventExtras";
+import { CroppedImage, FEATURE_FRAME_MIN_HEIGHT } from "~/components/CroppedImage";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Events – Terrible Football Liverpool" }];
@@ -35,7 +37,7 @@ export async function loader({ request }: { request: Request }) {
   const db = getDb();
   ensureSaturdayEvents(db, 12);
   const rows = db.prepare(
-    `SELECT e.id, e.event_date, e.created_at, e.title, e.description, e.location, e.time, e.custom, e.cancelled,
+    `SELECT e.id, e.event_date, e.created_at, e.title, e.description, e.location, e.time, e.custom, e.cancelled, e.featured, e.feature_image_id, e.feature_image_crop,
        COUNT(s.id) + COALESCE(SUM(s.guest_count), 0) as signup_count
      FROM events e
      LEFT JOIN event_signups s ON s.event_id = e.id
@@ -48,6 +50,8 @@ export async function loader({ request }: { request: Request }) {
     signup_count: Number(r.signup_count),
   }));
   const events = allEvents.filter((e) => !isEventEnded(e));
+  // Pinned "signature" events: upcoming, not cancelled, soonest first.
+  const featuredEvents = events.filter((e) => e.featured && !e.cancelled);
   // Archive: ended events, most recent first.
   const pastEvents = allEvents.filter((e) => isEventEnded(e)).reverse();
 
@@ -79,6 +83,7 @@ export async function loader({ request }: { request: Request }) {
 
   return {
     months,
+    featuredEvents,
     archiveMonths,
     archiveCount: pastEvents.length,
     location: LOCATION,
@@ -201,7 +206,7 @@ function formatBlockedDate(unixSeconds: number) {
 }
 
 export default function EventsIndex() {
-  const { months, archiveMonths, archiveCount, location, time, userSignedUpEventIds, signupEmojiPreview, blockedUntil, isAdmin } = useLoaderData<typeof loader>();
+  const { months, featuredEvents, archiveMonths, archiveCount, location, time, userSignedUpEventIds, signupEmojiPreview, blockedUntil, isAdmin } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const [bulkMode, setBulkMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -209,6 +214,13 @@ export default function EventsIndex() {
   const [blockedToast, setBlockedToast] = useState<string | null>(null);
   const [showArchive, setShowArchive] = useState(false);
   const userSignedUpSet = new Set(userSignedUpEventIds ?? []);
+  // Outside bulk mode, featured events live in the hero instead of the grid.
+  const featuredIds = new Set(featuredEvents.map((e) => e.id));
+  const gridMonths = bulkMode
+    ? months
+    : months
+        .map((m) => ({ ...m, events: m.events.filter((e) => !featuredIds.has(e.id)) }))
+        .filter((m) => m.events.length > 0);
   const idsToUnsignup = (userSignedUpEventIds ?? []).filter((id) => !selectedIds.has(id));
 
   useEffect(() => {
@@ -274,24 +286,36 @@ export default function EventsIndex() {
             Ended
           </span>
         ) : null}
-        {!event.custom && (
+        {event.feature_image_id ? (
+          <CroppedImage
+            src={imageUrl(event.feature_image_id)}
+            crop={parseCrop(event.feature_image_crop)}
+            loading="lazy"
+            className={cancelled ? "opacity-40 grayscale" : ""}
+          />
+        ) : !event.custom && (
           <SessionImage
             seed={event.id}
             className={`h-full w-full text-neutral-500 dark:text-neutral-400 ${cancelled ? "opacity-40 grayscale" : ""}`}
           />
         )}
       </div>
-      <div className="p-4 flex flex-col gap-1">
-        <span className="text-[17px] font-semibold text-neutral-900 dark:text-white">
+      {/* flex-1 + mt-auto on the sign-ups row keep that row aligned along the
+          bottom of every card in a grid row, whatever the title/location length. */}
+      <div className="p-4 flex flex-1 flex-col gap-1">
+        <span className="text-[17px] font-semibold text-neutral-900 dark:text-white line-clamp-2">
           {event.title?.trim() || "Terrible Football Liverpool"}
         </span>
         <span className="text-[15px] text-neutral-600 dark:text-neutral-300">
           {formatDate(event.event_date)} at {event.time?.trim() || time}
         </span>
-        <span className="text-[13px] text-neutral-500 dark:text-neutral-400">
+        <span
+          className="text-[13px] text-neutral-500 dark:text-neutral-400 line-clamp-2"
+          title={event.location?.trim() || location}
+        >
           {event.location?.trim() || location}
         </span>
-        <span className="text-[13px] text-neutral-500 dark:text-neutral-400 mt-0.5 flex items-center justify-end gap-2 flex-wrap">
+        <span className="text-[13px] text-neutral-500 dark:text-neutral-400 mt-auto pt-1.5 flex items-center justify-end gap-2 flex-wrap">
           <span>
             {event.signup_count === 0
               ? past ? "No one signed up" : "No one signed up yet"
@@ -459,7 +483,108 @@ export default function EventsIndex() {
             Removed from {actionData.removed} {actionData.removed === 1 ? "event" : "events"}.
           </p>
         )}
-        {renderMonths(months)}
+        {!bulkMode &&
+          featuredEvents.map((event) => {
+            const going = userSignedUpSet.has(event.id);
+            const preview = signupEmojiPreview?.[event.id];
+            return (
+              <Link
+                key={event.id}
+                to={`/events/${event.id}`}
+                // isolate + explicit z-indexes: photo, then tint, then glow, then text.
+                className={`group relative isolate mb-8 flex flex-col justify-end overflow-hidden rounded-3xl bg-gradient-to-br from-[#f56772] via-[#f0718f] to-[#8b5cf6] text-white shadow-lg shadow-[#f56772]/20 dark:shadow-none transition-transform active:scale-[0.99] ${
+                  event.feature_image_id ? FEATURE_FRAME_MIN_HEIGHT : ""
+                }`}
+              >
+                {event.feature_image_id && (
+                  <>
+                    <div className="absolute inset-0 z-0 bg-neutral-900">
+                      <CroppedImage
+                        src={imageUrl(event.feature_image_id)}
+                        crop={parseCrop(event.feature_image_crop)}
+                        className="transition-transform duration-700 group-hover:scale-105"
+                      />
+                    </div>
+                    {/* Keeps the text readable over any photo while tinting it with the brand colours. */}
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-0 z-[1] bg-gradient-to-t from-black/80 via-black/35 to-[#f56772]/25"
+                    />
+                  </>
+                )}
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute z-[2] -top-16 -right-10 h-56 w-56 rounded-full blur-3xl ${
+                    event.feature_image_id ? "bg-white/10" : "bg-white/20"
+                  }`}
+                  style={{ animation: "float-slow 14s ease-in-out infinite" }}
+                />
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute z-[2] -bottom-20 -left-10 h-56 w-56 rounded-full blur-3xl ${
+                    event.feature_image_id ? "bg-[#f56772]/25" : "bg-amber-300/30"
+                  }`}
+                  style={{ animation: "float-slow-alt 18s ease-in-out infinite" }}
+                />
+                <div className="relative z-10 p-6 md:p-8 flex flex-col md:flex-row md:items-end md:justify-between gap-6">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 mb-3">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-white/20 backdrop-blur-sm px-3 py-1 text-[12px] font-semibold uppercase tracking-wide">
+                        <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7.1L12 17.3 5.8 21l1.6-7.1L2 9.2l7.1-.6z" />
+                        </svg>
+                        Featured event
+                      </span>
+                      {going && (
+                        <span className="inline-flex items-center rounded-full bg-white text-[#e0475a] px-3 py-1 text-[12px] font-semibold">
+                          You&apos;re going
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-[26px] md:text-[32px] font-bold leading-tight break-words">
+                      {event.title?.trim() || "Terrible Football Liverpool"}
+                    </h2>
+                    {event.description?.trim() && (
+                      <p className="mt-2 text-[16px] text-white/90 max-w-xl">{event.description}</p>
+                    )}
+                    <div className="mt-4 flex flex-col gap-1 text-[15px] text-white/90">
+                      <span>
+                        {formatDate(event.event_date)} at {event.time?.trim() || time}
+                      </span>
+                      <span className="text-white/75">{event.location?.trim() || location}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-4 md:flex-col md:items-end shrink-0">
+                    <div className="flex items-center gap-2 text-[14px] text-white/90">
+                      {preview?.emojis?.length ? (
+                        <span className="flex items-center -space-x-1.5">
+                          {preview.emojis.map((emoji, i) => (
+                            <span
+                              key={i}
+                              className="inline-grid place-items-center rounded-full bg-white border-2 border-white/60 text-[12px] leading-none"
+                              style={{ width: 24, height: 24 }}
+                            >
+                              {emoji}
+                            </span>
+                          ))}
+                        </span>
+                      ) : null}
+                      <span>
+                        {event.signup_count === 0 ? "Be the first to sign up" : `${event.signup_count} going`}
+                      </span>
+                    </div>
+                    <span className="inline-flex items-center gap-1.5 rounded-xl bg-white px-5 py-2.5 text-[15px] font-semibold text-[#e0475a] shadow-sm group-hover:bg-white/90 transition-colors">
+                      {going ? "View event" : "Sign up"}
+                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5} aria-hidden="true">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
+                      </svg>
+                    </span>
+                  </div>
+                </div>
+              </Link>
+            );
+          })}
+        {renderMonths(gridMonths)}
 
         {!bulkMode && archiveCount > 0 && (
           <section className="mt-10">

@@ -1,7 +1,9 @@
-import { Form, Link, redirect, useActionData } from "react-router";
+import { Link, redirect, useActionData, useLoaderData } from "react-router";
+import { EventForm } from "~/components/EventForm";
 import type { Route } from "./+types/events.create";
 import { requireAdmin } from "~/lib/auth.server";
-import { getDb, createCustomEvent } from "~/lib/db.server";
+import { getDb, createCustomEvent, getHostCandidates, setEventHosts, deleteUnusedImages } from "~/lib/db.server";
+import { parseEventExtrasWithImage, parseHostIds } from "~/lib/eventForm.server";
 
 export function meta({}: Route.MetaArgs) {
   return [{ title: "Create event – Terrible Football Liverpool" }];
@@ -9,7 +11,10 @@ export function meta({}: Route.MetaArgs) {
 
 export async function loader({ request }: Route.LoaderArgs) {
   await requireAdmin(request);
-  return null;
+  return {
+    googleMapsApiKey: process.env.GOOGLE_MAPS_API_KEY?.trim() || null,
+    hostCandidates: getHostCandidates(getDb()),
+  };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -20,13 +25,14 @@ export async function action({ request }: Route.ActionArgs) {
   const description = formData.get("description");
   const location = formData.get("location");
   const time = formData.get("time");
-  const content = formData.get("content");
 
   if (typeof eventDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate.trim())) {
     return { error: "Please choose a valid date." };
   }
 
   const db = getDb();
+  const { extras, error } = await parseEventExtrasWithImage(formData, db, null);
+  if (error) return { error };
   try {
     const event = createCustomEvent(db, {
       event_date: eventDate.trim(),
@@ -34,19 +40,22 @@ export async function action({ request }: Route.ActionArgs) {
       description: typeof description === "string" && description.trim() ? description.trim() : null,
       location: typeof location === "string" && location.trim() ? location.trim() : null,
       time: typeof time === "string" && time.trim() ? time.trim() : null,
-      content: typeof content === "string" && content.trim() ? content.trim() : null,
+      extras,
+      featured: formData.get("featured") === "on",
     });
+    setEventHosts(db, event.id, parseHostIds(formData));
     return redirect(`/events/${event.id}`);
   } catch (e) {
+    console.error(e);
     return { error: "Failed to create event. Please try again." };
+  } finally {
+    deleteUnusedImages(db); // drops the upload if creating the event failed
   }
 }
 
 export default function EventsCreate() {
   const actionData = useActionData<typeof action>();
-
-  const inputClass =
-    "w-full rounded-xl bg-neutral-100 dark:bg-neutral-700/50 border-0 px-4 py-3 text-[17px] text-neutral-900 dark:text-white placeholder-neutral-400 focus:outline-none focus:ring-2 focus:ring-[#f56772] focus:ring-offset-2 dark:focus:ring-offset-neutral-800";
+  const { googleMapsApiKey, hostCandidates } = useLoaderData<typeof loader>();
 
   return (
     <main className="min-h-screen bg-[#f5f5f7] dark:bg-[#1c1c1e] p-6 pb-12">
@@ -60,97 +69,12 @@ export default function EventsCreate() {
         <p className="text-[15px] text-neutral-500 dark:text-neutral-400 mb-8">
           Add a one-off event on any date. It's shown alongside the regular Saturday and Wednesday events.
         </p>
-        <Form
-          method="post"
-          className="space-y-5 rounded-3xl bg-white dark:bg-neutral-800/80 p-6 shadow-sm dark:shadow-none border border-neutral-200/60 dark:border-neutral-700/60"
-        >
-          {actionData?.error && (
-            <div className="rounded-xl bg-red-500/10 text-red-600 dark:text-red-400 px-3 py-2.5 text-[15px]">
-              {actionData.error}
-            </div>
-          )}
-          <div>
-            <label htmlFor="event_date" className="block text-[13px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-              Date
-            </label>
-            <input
-              id="event_date"
-              name="event_date"
-              type="date"
-              required
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label htmlFor="title" className="block text-[13px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-              Title
-            </label>
-            <input
-              id="title"
-              name="title"
-              type="text"
-              placeholder="Terrible Football Liverpool"
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label htmlFor="time" className="block text-[13px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-              Time
-            </label>
-            <input
-              id="time"
-              name="time"
-              type="text"
-              placeholder="10:30am"
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label htmlFor="location" className="block text-[13px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-              Location
-            </label>
-            <input
-              id="location"
-              name="location"
-              type="text"
-              placeholder="Wavertree Botanic Gardens, Edge Lane, Innovation Boulevard, Liverpool"
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label htmlFor="description" className="block text-[13px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-              Description
-            </label>
-            <input
-              id="description"
-              name="description"
-              type="text"
-              placeholder="Description (optional)"
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label htmlFor="content" className="block text-[13px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-              Content
-            </label>
-            <textarea
-              id="content"
-              name="content"
-              rows={6}
-              placeholder="Content (optional) — Markdown supported"
-              className={`${inputClass} resize-y min-h-[140px]`}
-            />
-            <p className="mt-1.5 text-[13px] text-neutral-500 dark:text-neutral-400">
-              Markdown supported — **bold**, _italic_, lists, links, etc.
-            </p>
-          </div>
-          <button
-            type="submit"
-            className="w-full rounded-xl bg-[#f56772] px-4 py-3 text-[17px] font-medium text-white hover:opacity-90 active:opacity-80 transition-opacity"
-          >
-            Create event
-          </button>
-        </Form>
+        <EventForm
+          hostCandidates={hostCandidates}
+          googleMapsApiKey={googleMapsApiKey}
+          error={actionData?.error}
+          submitLabel="Create event"
+        />
       </div>
     </main>
   );

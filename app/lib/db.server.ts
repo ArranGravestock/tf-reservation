@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
+import { cleanUrl, parseCrop, parseSocialLinks, type EventExtras, type SocialLink } from "./eventExtras";
 
 const DB_PATH = process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "reservation.db");
 
@@ -86,6 +87,15 @@ function createDb(): Database.Database {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    -- Uploaded images (event feature images), kept in the DB so they live on
+    -- the same persistent volume as everything else.
+    CREATE TABLE IF NOT EXISTS images (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mime TEXT NOT NULL,
+      data BLOB NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
   `);
   // Migration: fold the older one-way `admin_messages` table (pre-conversations)
   // into a conversation per sender, then drop it — it only ever shipped as a
@@ -155,6 +165,26 @@ function createDb(): Database.Database {
     // Longer-form, Markdown-rendered content shown on the event page — separate
     // from the plain-text `description` used in listings/summaries.
     db.exec("ALTER TABLE events ADD COLUMN content TEXT");
+  }
+  eventCols = db.prepare("PRAGMA table_info(events)").all() as { name: string }[];
+  if (!eventCols.some((c) => c.name === "featured")) {
+    // Admin-pinned "signature" event, shown as a hero listing at the top of
+    // the events page (e.g. a social) until it ends.
+    db.exec("ALTER TABLE events ADD COLUMN featured INTEGER NOT NULL DEFAULT 0");
+  }
+  // Editable event-page extras (previously hardcoded for regular events).
+  for (const [col, def] of [
+    ["social_links", "TEXT"], // JSON array of { url, label }
+    ["whatsapp_link", "TEXT"],
+    ["whatsapp_note", "TEXT"],
+    ["donation_link", "TEXT"],
+    ["donation_label", "TEXT"],
+    ["show_banner", "INTEGER NOT NULL DEFAULT 0"],
+    ["feature_image_id", "INTEGER"],
+    ["feature_image_crop", "TEXT"], // JSON { x, y, w, h } fractions of the original image
+  ] as const) {
+    eventCols = db.prepare("PRAGMA table_info(events)").all() as { name: string }[];
+    if (!eventCols.some((c) => c.name === col)) db.exec(`ALTER TABLE events ADD COLUMN ${col} ${def}`);
   }
   // Drop the legacy UNIQUE(event_date) constraint so multiple events (e.g. a
   // custom event alongside the regular recurring one) can share a date. SQLite
@@ -337,6 +367,33 @@ function createDb(): Database.Database {
     console.log('[db] Promoted "ArranGravestock" to super admin');
   }
 
+  // One-time: regular events used to render their page content from hardcoded
+  // markup. Copy that content (now the default template) onto every existing
+  // regular event that has none, so they look the same but are editable.
+  const backfilled = db.prepare("SELECT 1 FROM app_settings WHERE key = 'regular_extras_backfilled'").get();
+  if (!backfilled) {
+    const tpl = getRegularEventTemplate(db);
+    db.transaction(() => {
+      // Events that already had admin-written content showed it above the
+      // hardcoded blocks, so keep it and append the template after it.
+      db.prepare(
+        `UPDATE events SET
+           content = CASE WHEN content IS NULL OR TRIM(content) = '' THEN @content
+                          ELSE content || char(10) || char(10) || @content END,
+           social_links = COALESCE(social_links, @social_links),
+           whatsapp_link = COALESCE(whatsapp_link, @whatsapp_link),
+           whatsapp_note = COALESCE(whatsapp_note, @whatsapp_note),
+           donation_link = COALESCE(donation_link, @donation_link),
+           donation_label = COALESCE(donation_label, @donation_label),
+           show_banner = @show_banner,
+           feature_image_id = COALESCE(feature_image_id, @feature_image_id),
+           feature_image_crop = COALESCE(feature_image_crop, @feature_image_crop)
+         WHERE custom = 0`
+      ).run(extrasToRow(tpl));
+      db.prepare("INSERT INTO app_settings (key, value) VALUES ('regular_extras_backfilled', '1')").run();
+    })();
+  }
+
   return db;
 }
 
@@ -457,7 +514,140 @@ export type Event = {
   cancelled?: number;
   custom?: number;
   content?: string | null;
+  featured?: number;
+  social_links?: string | null;
+  whatsapp_link?: string | null;
+  whatsapp_note?: string | null;
+  donation_link?: string | null;
+  donation_label?: string | null;
+  show_banner?: number;
+  feature_image_id?: number | null;
+  feature_image_crop?: string | null;
 };
+
+/** The page content regular (recurring) events had before it became editable — the template's starting point. */
+export const DEFAULT_REGULAR_EVENT_EXTRAS: EventExtras = {
+  content: `## Key info
+
+- This event: {{time}} at {{location}}
+- Everyone is welcome — every skill level, gender, sexuality. Just gotta be over 18!
+- No one gets upset if we miss a pass… or the ball altogether. Skills vary from old semi-pro players to never kicked a ball. We weren't fibbing when we said inclusive.
+- Hosted at the southern side of Wavertree Botanic Gardens
+- Follow us on social media — tons of info on there!
+
+## Join us
+
+Come join us for free football for anyone aged 18+ — open to players of any background and ability. Terrible Football has been running successfully across several venues in London for over 5 years.
+
+We kick off at {{time}} and ask everyone to be there 15 minutes before so we can make teams and such! If you show up late and we've started, you may have to wait until the next game. We usually play at the same location, but the space is occasionally used for other events, so we may move to a different spot in the park at short notice.
+
+## Frequently asked questions
+
+[View our FAQ](/faq)`,
+  social_links: [
+    { url: "https://www.facebook.com/TerribleFC.", label: "TerribleFC" },
+    { url: "https://www.instagram.com/terriblefootballliverpool/", label: "@terriblefootballliverpool" },
+    { url: "https://www.youtube.com/@TerribleFootballLiverpool", label: "@TerribleFootballLiverpool" },
+  ],
+  whatsapp_link: "https://chat.whatsapp.com/",
+  whatsapp_note:
+    "Due to a bot problem we now require your WhatsApp name to match your fullname. If they do not match you will not be accepted.",
+  donation_link: `https://monzo.me/arrangravestock?d=${encodeURIComponent("Terrible Football donation")}`,
+  donation_label: "Donate via Monzo",
+  show_banner: true,
+  feature_image_id: null,
+  feature_image_crop: null,
+};
+
+/** Read an event row's extras into their structured form. */
+export function eventExtras(event: Event): EventExtras {
+  return {
+    content: event.content ?? null,
+    social_links: parseSocialLinks(event.social_links),
+    whatsapp_link: event.whatsapp_link ?? null,
+    whatsapp_note: event.whatsapp_note ?? null,
+    donation_link: event.donation_link ?? null,
+    donation_label: event.donation_label ?? null,
+    show_banner: !!event.show_banner,
+    feature_image_id: event.feature_image_id ?? null,
+    feature_image_crop: parseCrop(event.feature_image_crop),
+  };
+}
+
+function extrasToRow(x: EventExtras) {
+  const links: SocialLink[] = x.social_links
+    .map((l) => ({ url: cleanUrl(l.url) ?? "", label: l.label.trim() }))
+    .filter((l) => l.url);
+  return {
+    content: x.content?.trim() || null,
+    social_links: links.length ? JSON.stringify(links) : null,
+    whatsapp_link: cleanUrl(x.whatsapp_link),
+    whatsapp_note: x.whatsapp_note?.trim() || null,
+    donation_link: cleanUrl(x.donation_link),
+    donation_label: x.donation_label?.trim() || null,
+    show_banner: x.show_banner ? 1 : 0,
+    feature_image_id: x.feature_image_id ?? null,
+    // A crop only means something alongside an image.
+    feature_image_crop: x.feature_image_id && x.feature_image_crop ? JSON.stringify(x.feature_image_crop) : null,
+  };
+}
+
+const TEMPLATE_KEY = "regular_event_template";
+
+/** Defaults copied onto each newly generated regular event. Editable in Admin → Configuration. */
+export function getRegularEventTemplate(db: Database.Database): EventExtras {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = ?").get(TEMPLATE_KEY) as
+    | { value: string }
+    | undefined;
+  if (!row) return DEFAULT_REGULAR_EVENT_EXTRAS;
+  try {
+    const saved = JSON.parse(row.value) as Partial<EventExtras>;
+    return {
+      ...DEFAULT_REGULAR_EVENT_EXTRAS,
+      ...saved,
+      social_links: parseSocialLinks(JSON.stringify(saved.social_links ?? [])),
+      feature_image_crop: parseCrop(saved.feature_image_crop),
+    };
+  } catch {
+    return DEFAULT_REGULAR_EVENT_EXTRAS;
+  }
+}
+
+/**
+ * Save the regular-event template. With `applyToUpcoming`, also overwrite the
+ * extras of every regular event that hasn't ended yet (including ones that
+ * were edited individually). Returns how many events were updated.
+ */
+export function setRegularEventTemplate(
+  db: Database.Database,
+  template: EventExtras,
+  applyToUpcoming: boolean
+): number {
+  const row = extrasToRow(template);
+  const stored: EventExtras = {
+    ...row,
+    social_links: parseSocialLinks(row.social_links),
+    show_banner: !!row.show_banner,
+    feature_image_crop: parseCrop(row.feature_image_crop),
+  };
+  return db.transaction(() => {
+    db.prepare(
+      "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).run(TEMPLATE_KEY, JSON.stringify(stored));
+    if (!applyToUpcoming) return 0;
+    const upcoming = (
+      db.prepare("SELECT id, event_date, time FROM events WHERE custom = 0 AND cancelled = 0 AND event_date >= date('now', '-1 day')").all() as Pick<Event, "id" | "event_date" | "time">[]
+    ).filter((e) => !isEventEnded(e));
+    const update = db.prepare(
+      `UPDATE events SET content = @content, social_links = @social_links, whatsapp_link = @whatsapp_link,
+         whatsapp_note = @whatsapp_note, donation_link = @donation_link, donation_label = @donation_label,
+         show_banner = @show_banner, feature_image_id = @feature_image_id, feature_image_crop = @feature_image_crop
+       WHERE id = @id`
+    );
+    for (const e of upcoming) update.run({ ...row, id: e.id });
+    return upcoming.length;
+  })();
+}
 
 const DEFAULT_EVENT_HOUR = 10;
 const DEFAULT_EVENT_MINUTE = 30;
@@ -662,8 +852,11 @@ export function ensureRecurringEvents(db: Database.Database, count = 12) {
   // for an existing non-custom event on that date instead of relying on a
   // DB-level UNIQUE constraint.
   const existing = db.prepare("SELECT 1 FROM events WHERE event_date = ? AND custom = 0");
-  const withTime = db.prepare("INSERT INTO events (event_date, time) VALUES (?, ?)");
-  const withoutTime = db.prepare("INSERT INTO events (event_date) VALUES (?)");
+  const insert = db.prepare(
+    `INSERT INTO events (event_date, time, content, social_links, whatsapp_link, whatsapp_note, donation_link, donation_label, show_banner, feature_image_id, feature_image_crop)
+     VALUES (@event_date, @time, @content, @social_links, @whatsapp_link, @whatsapp_note, @donation_link, @donation_label, @show_banner, @feature_image_id, @feature_image_crop)`
+  );
+  let templateRow: ReturnType<typeof extrasToRow> | null = null;
   for (const cfg of RECURRING_EVENT_DAYS) {
     const enabled = isAutoCreateEnabled(db, cfg.label);
     const pausedFrom = enabled ? null : getAutoCreatePausedFrom(db, cfg.label);
@@ -671,8 +864,8 @@ export function ensureRecurringEvents(db: Database.Database, count = 12) {
     for (const date of dates) {
       if (!enabled && (pausedFrom === null || date >= pausedFrom)) continue;
       if (existing.get(date)) continue;
-      if (cfg.time) withTime.run(date, cfg.time);
-      else withoutTime.run(date);
+      templateRow ??= extrasToRow(getRegularEventTemplate(db));
+      insert.run({ ...templateRow, event_date: date, time: cfg.time });
     }
   }
 }
@@ -700,6 +893,8 @@ export function updateEvent(
     location?: string | null;
     time?: string | null;
     content?: string | null;
+    featured?: boolean;
+    extras?: EventExtras;
   }
 ) {
   const fields: string[] = [];
@@ -728,6 +923,23 @@ export function updateEvent(
     fields.push("content = ?");
     values.push(updates.content || null);
   }
+  if (updates.featured !== undefined) {
+    fields.push("featured = ?");
+    values.push(updates.featured ? 1 : 0);
+  }
+  if (updates.extras !== undefined) {
+    // content is part of extras; it wins over a separately passed `content`.
+    const row = extrasToRow(updates.extras);
+    for (const [col, val] of Object.entries(row)) {
+      const i = fields.indexOf(`${col} = ?`);
+      if (i !== -1) {
+        values[i] = val;
+      } else {
+        fields.push(`${col} = ?`);
+        values.push(val);
+      }
+    }
+  }
   if (fields.length === 0) return;
   values.push(eventId);
   db.prepare(`UPDATE events SET ${fields.join(", ")} WHERE id = ?`).run(...values);
@@ -743,21 +955,70 @@ export function createCustomEvent(
     location?: string | null;
     time?: string | null;
     content?: string | null;
+    featured?: boolean;
+    extras?: EventExtras;
   }
 ): Event {
+  const extras = extrasToRow(
+    opts.extras ?? {
+      content: opts.content ?? null,
+      social_links: [],
+      whatsapp_link: null,
+      whatsapp_note: null,
+      donation_link: null,
+      donation_label: null,
+      show_banner: false,
+      feature_image_id: null,
+      feature_image_crop: null,
+    }
+  );
   const run = db
     .prepare(
-      "INSERT INTO events (event_date, title, description, location, time, content, custom) VALUES (?, ?, ?, ?, ?, ?, 1)"
+      `INSERT INTO events (event_date, title, description, location, time, featured, custom,
+         content, social_links, whatsapp_link, whatsapp_note, donation_link, donation_label, show_banner, feature_image_id, feature_image_crop)
+       VALUES (@event_date, @title, @description, @location, @time, @featured, 1,
+         @content, @social_links, @whatsapp_link, @whatsapp_note, @donation_link, @donation_label, @show_banner, @feature_image_id, @feature_image_crop)`
     )
-    .run(
-      opts.event_date,
-      opts.title || null,
-      opts.description || null,
-      opts.location || null,
-      opts.time || null,
-      opts.content || null
-    );
+    .run({
+      event_date: opts.event_date,
+      title: opts.title || null,
+      description: opts.description || null,
+      location: opts.location || null,
+      time: opts.time || null,
+      featured: opts.featured ? 1 : 0,
+      ...extras,
+    });
   return db.prepare("SELECT * FROM events WHERE id = ?").get(run.lastInsertRowid) as Event;
+}
+
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+/** Detect a supported image type from its first bytes (never trust the browser-supplied type). */
+export function sniffImageMime(bytes: Uint8Array): string | null {
+  const ascii = (from: number, to: number) => String.fromCharCode(...bytes.subarray(from, to));
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes[0] === 0x89 && ascii(1, 4) === "PNG") return "image/png";
+  if (ascii(0, 4) === "GIF8") return "image/gif";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  if (ascii(4, 8) === "ftyp" && ["avif", "avis"].includes(ascii(8, 12))) return "image/avif";
+  return null;
+}
+
+export function saveImage(db: Database.Database, mime: string, data: Uint8Array): number {
+  return Number(db.prepare("INSERT INTO images (mime, data) VALUES (?, ?)").run(mime, Buffer.from(data)).lastInsertRowid);
+}
+
+export function getImage(db: Database.Database, id: number): { mime: string; data: Buffer } | null {
+  return (db.prepare("SELECT mime, data FROM images WHERE id = ?").get(id) as { mime: string; data: Buffer } | undefined) ?? null;
+}
+
+/** Delete uploaded images that no event and not the regular-event template points at. Call after saving. */
+export function deleteUnusedImages(db: Database.Database): void {
+  const templateImage = getRegularEventTemplate(db).feature_image_id ?? -1;
+  db.prepare(
+    `DELETE FROM images
+     WHERE id != ? AND id NOT IN (SELECT feature_image_id FROM events WHERE feature_image_id IS NOT NULL)`
+  ).run(templateImage);
 }
 
 /** Usernames that host every event by default (case-insensitive). */
@@ -793,6 +1054,40 @@ export function getEventHosts(db: Database.Database, eventId: number): HostUser[
     if (ar !== br) return ar - br;
     return a.username.localeCompare(b.username);
   });
+}
+
+export type HostCandidate = HostUser & { is_admin: number; is_default_host: boolean };
+
+/** Every user who could host an event, admins first, then alphabetically by name. */
+export function getHostCandidates(db: Database.Database): HostCandidate[] {
+  const defaults = new Set(DEFAULT_HOST_USERNAMES.map((u) => u.toLowerCase()));
+  const rows = db
+    .prepare(
+      `SELECT id, username, first_name, last_name, profile_emoji, is_admin FROM users
+       WHERE scheduled_deletion_at IS NULL
+       ORDER BY is_admin DESC,
+         LOWER(COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username))`
+    )
+    .all() as (HostUser & { is_admin: number })[];
+  return rows.map((r) => ({ ...r, is_default_host: defaults.has(r.username.toLowerCase()) }));
+}
+
+/**
+ * Replace an event's chosen hosts. Default hosts are always included by
+ * getEventHosts, so they're skipped here; unknown user ids are ignored.
+ */
+export function setEventHosts(db: Database.Database, eventId: number, userIds: number[]): void {
+  const defaults = new Set(DEFAULT_HOST_USERNAMES.map((u) => u.toLowerCase()));
+  const lookup = db.prepare("SELECT username FROM users WHERE id = ?");
+  const insert = db.prepare("INSERT OR IGNORE INTO event_hosts (event_id, user_id) VALUES (?, ?)");
+  db.transaction(() => {
+    db.prepare("DELETE FROM event_hosts WHERE event_id = ?").run(eventId);
+    for (const uid of new Set(userIds)) {
+      const row = lookup.get(uid) as { username: string } | undefined;
+      if (!row || defaults.has(row.username.toLowerCase())) continue;
+      insert.run(eventId, uid);
+    }
+  })();
 }
 
 /** True if the user is a host of the event (default host or added themselves). */

@@ -1,8 +1,26 @@
 import { useState } from "react";
+import { Form, useActionData, useNavigation } from "react-router";
 import { useFetcher } from "react-router";
+import { MarkdownEditor } from "~/components/MarkdownEditor";
+import {
+  DonationField,
+  FeatureImageField,
+  FootballBannerField,
+  SocialLinksField,
+  WhatsAppField,
+} from "~/components/EventExtrasFields";
 import type { Route } from "./+types/admin.configuration";
 import { requireAdmin } from "~/lib/auth.server";
-import { ALL_WEEKDAYS, getAutoCreateSettings, setAutoCreateConfig, getDb } from "~/lib/db.server";
+import {
+  ALL_WEEKDAYS,
+  getAutoCreateSettings,
+  setAutoCreateConfig,
+  getDb,
+  getRegularEventTemplate,
+  setRegularEventTemplate,
+  deleteUnusedImages,
+} from "~/lib/db.server";
+import { parseEventExtrasWithImage } from "~/lib/eventForm.server";
 import type { RecurringDay } from "~/lib/db.server";
 
 // Duplicated (not imported) so this component doesn't pull the server-only
@@ -28,13 +46,25 @@ function todayIso() {
 
 export async function loader({ request }: Route.LoaderArgs) {
   await requireAdmin(request);
-  const autoCreate = getAutoCreateSettings(getDb());
-  return { autoCreate };
+  const db = getDb();
+  return { autoCreate: getAutoCreateSettings(db), template: getRegularEventTemplate(db) };
 }
 
 export async function action({ request }: Route.ActionArgs) {
   await requireAdmin(request);
   const formData = await request.formData();
+  if (formData.get("intent") === "template") {
+    const db = getDb();
+    const { extras, error } = await parseEventExtrasWithImage(
+      formData,
+      db,
+      getRegularEventTemplate(db).feature_image_id
+    );
+    if (error) return { templateError: error };
+    const updated = setRegularEventTemplate(db, extras, formData.get("apply_to_upcoming") === "on");
+    deleteUnusedImages(db);
+    return { templateSaved: true, updated };
+  }
   const day = formData.get("day");
   const enabled = formData.get("enabled");
   const fromDate = String(formData.get("fromDate") ?? "").trim();
@@ -45,6 +75,10 @@ export async function action({ request }: Route.ActionArgs) {
   return null;
 }
 
+const TEMPLATE_INPUT =
+  "w-full rounded-xl bg-white dark:bg-neutral-700 border border-neutral-200 dark:border-neutral-600 px-3 py-2 text-[15px] text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#f56772]";
+const TEMPLATE_LABEL = "block text-[13px] font-medium text-neutral-600 dark:text-neutral-400 mb-1.5";
+
 function formatDate(dateStr: string) {
   return new Date(dateStr + "T12:00:00").toLocaleDateString("en-GB", {
     day: "numeric",
@@ -54,7 +88,10 @@ function formatDate(dateStr: string) {
 }
 
 export default function AdminConfiguration({ loaderData }: Route.ComponentProps) {
-  const { autoCreate } = loaderData;
+  const { autoCreate, template } = loaderData;
+  const actionData = useActionData<typeof action>();
+  const navigation = useNavigation();
+  const savingTemplate = navigation.state === "submitting" && navigation.formData?.get("intent") === "template";
   const fetcher = useFetcher();
   const isSubmitting = fetcher.state !== "idle";
   const today = todayIso();
@@ -125,6 +162,64 @@ export default function AdminConfiguration({ loaderData }: Route.ComponentProps)
             );
           })}
         </div>
+
+        <h2 id="regular-template" className="text-[22px] font-semibold text-neutral-900 dark:text-white mt-12 mb-2">
+          Regular event page
+        </h2>
+        <p className="text-[15px] text-neutral-500 dark:text-neutral-400 mb-6">
+          The content and links each new Saturday/Wednesday event starts with. Every event can still be edited on its
+          own afterwards.
+        </p>
+        <Form
+          method="post"
+          encType="multipart/form-data"
+          className="space-y-5 rounded-2xl bg-white dark:bg-neutral-800/80 p-5 border border-neutral-200/60 dark:border-neutral-700/60"
+        >
+          <input type="hidden" name="intent" value="template" />
+          {actionData && "templateError" in actionData && (
+            <div role="alert" className="rounded-xl bg-red-500/10 text-red-600 dark:text-red-400 px-3 py-2.5 text-[15px]">
+              {actionData.templateError}
+            </div>
+          )}
+          {actionData && "templateSaved" in actionData && (
+            <div role="status" className="rounded-xl bg-green-500/10 text-green-700 dark:text-green-400 px-3 py-2.5 text-[15px]">
+              Saved.
+              {(actionData.updated ?? 0) > 0 &&
+                ` Updated ${actionData.updated} upcoming ${actionData.updated === 1 ? "event" : "events"}.`}
+            </div>
+          )}
+          {/* Same order as the event page. */}
+          <FeatureImageField defaults={template} labelClass={TEMPLATE_LABEL} />
+          <div>
+            <label htmlFor="template-content" className={TEMPLATE_LABEL}>Content</label>
+            <MarkdownEditor id="template-content" name="content" rows={14} defaultValue={template.content ?? ""} />
+          </div>
+          <SocialLinksField defaults={template} inputClass={TEMPLATE_INPUT} labelClass={TEMPLATE_LABEL} />
+          <DonationField defaults={template} inputClass={TEMPLATE_INPUT} labelClass={TEMPLATE_LABEL} />
+          <WhatsAppField defaults={template} inputClass={TEMPLATE_INPUT} labelClass={TEMPLATE_LABEL} />
+          <FootballBannerField defaults={template} />
+          <label className="flex items-start gap-2.5 rounded-xl bg-amber-500/10 px-3 py-2.5 text-[15px] text-neutral-700 dark:text-neutral-300">
+            <input
+              type="checkbox"
+              name="apply_to_upcoming"
+              className="mt-0.5 rounded border-neutral-300 dark:border-neutral-600 text-[#f56772] focus:ring-[#f56772]"
+            />
+            <span>
+              Also apply to upcoming regular events
+              <span className="block text-[13px] text-neutral-500 dark:text-neutral-400">
+                Overwrites the content and links of every upcoming Saturday/Wednesday event, including any you&apos;ve
+                edited individually.
+              </span>
+            </span>
+          </label>
+          <button
+            type="submit"
+            disabled={savingTemplate}
+            className="rounded-xl bg-[#f56772] px-4 py-2.5 text-[15px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+          >
+            {savingTemplate ? "Saving…" : "Save defaults"}
+          </button>
+        </Form>
       </div>
 
       {disableDay && (

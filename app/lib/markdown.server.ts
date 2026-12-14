@@ -14,7 +14,13 @@ export function renderMarkdown(markdown: string): string {
     ],
     allowedAttributes: { a: ["href", "target", "rel"] },
     transformTags: {
-      a: sanitizeHtml.simpleTransform("a", { target: "_blank", rel: "noopener noreferrer" }),
+      // External links open in a new tab; in-app links (e.g. /faq) stay in place.
+      a: (tagName, attribs) => {
+        const href = attribs.href ?? "";
+        const out: Record<string, string> = { href };
+        if (/^https?:\/\//i.test(href)) Object.assign(out, { target: "_blank", rel: "noopener noreferrer" });
+        return { tagName, attribs: out };
+      },
     },
   });
 }
