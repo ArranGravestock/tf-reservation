@@ -357,6 +357,12 @@ function createDb(): Database.Database {
     db.exec("ALTER TABLE users ADD COLUMN blocked_reason TEXT");
   }
 
+  cols = db.prepare("PRAGMA table_info(users)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === "session_version")) {
+    // Bumped on every password change to sign out sessions issued before it.
+    db.exec("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0");
+  }
+
   // Enforce case-insensitive uniqueness for usernames and emails at the DB level
   // (the app also checks with LOWER(), but these indexes guard against races and
   // direct writes). Wrapped because index creation fails if the existing data
@@ -380,11 +386,10 @@ function createDb(): Database.Database {
   // startup so the first admin can be granted with a Railway variable alone —
   // no shell access needed. Idempotent; only promotes existing users, never
   // revokes. Re-applies automatically if the DB is ever recreated.
-  const adminUsernames = (process.env.ADMIN_USERNAMES ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (adminUsernames.length > 0) {
+  // Only while there are no admins at all, so an account that later takes one of
+  // these names isn't promoted.
+  const adminUsernames = bootstrapAdminUsernames();
+  if (adminUsernames.length > 0 && !db.prepare("SELECT 1 FROM users WHERE is_admin = 1").get()) {
     const promote = db.prepare("UPDATE users SET is_admin = 1 WHERE username = ? AND is_admin = 0");
     for (const uname of adminUsernames) {
       const res = promote.run(uname);
@@ -397,8 +402,8 @@ function createDb(): Database.Database {
   const superAdminPromote = db.prepare(
     "UPDATE users SET is_admin = 1, is_super_admin = 1 WHERE LOWER(username) = LOWER(?) AND is_super_admin = 0"
   );
-  const superAdminResult = superAdminPromote.run("ArranGravestock");
-  if (superAdminResult.changes > 0) {
+  const hasSuperAdmin = !!db.prepare("SELECT 1 FROM users WHERE is_super_admin = 1").get();
+  if (!hasSuperAdmin && superAdminPromote.run(DEFAULT_SUPER_ADMIN).changes > 0) {
     console.log('[db] Promoted "ArranGravestock" to super admin');
   }
 
@@ -488,6 +493,25 @@ export type User = {
   deletion_token_expires?: number | null;
   scheduled_deletion_at?: number | null;
 };
+
+const DEFAULT_SUPER_ADMIN = "ArranGravestock";
+
+function bootstrapAdminUsernames(): string[] {
+  return (process.env.ADMIN_USERNAMES ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Names that are promoted to admin at startup. Once the site has users, nobody
+ * can sign up with or rename to one, even if its owner has given it up.
+ */
+export function isReservedUsername(db: Database.Database, username: string): boolean {
+  const name = username.trim().toLowerCase();
+  const reserved = [DEFAULT_SUPER_ADMIN, ...bootstrapAdminUsernames()].some((r) => r.toLowerCase() === name);
+  return reserved && !!db.prepare("SELECT 1 FROM users LIMIT 1").get();
+}
 
 /** True while the user is serving a lateness block (blocked_until is in the future). */
 export function isUserBlocked(user: { blocked_until?: number | null }): boolean {

@@ -31,6 +31,16 @@ export const links: Route.LinksFunction = () => [
   { rel: "apple-touch-icon", href: "/apple-touch-icon-180x180.png" },
 ];
 
+export function headers() {
+  return {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    // Links in emails carry one-time tokens, so never pass full URLs to other sites.
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Strict-Transport-Security": "max-age=31536000",
+  };
+}
+
 export async function loader({ request }: { request: Request }) {
   const user = await getUser(request);
   const rawNotices = user ? getNoticesForUser(getDb(), user.id) : [];

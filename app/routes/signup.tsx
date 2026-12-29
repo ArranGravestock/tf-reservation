@@ -3,7 +3,7 @@ import { Form, redirect, useActionData, useLoaderData } from "react-router";
 import type { Route } from "./+types/signup";
 import { getUserId } from "~/lib/auth.server";
 import { hashPassword, createVerificationToken } from "~/lib/auth.server";
-import { getDb } from "~/lib/db.server";
+import { getDb, isReservedUsername } from "~/lib/db.server";
 import { isEmailConfigured, sendVerificationEmail } from "~/lib/email.server";
 import { validatePassword, MAX_PASSWORD_LENGTH } from "~/lib/password";
 import { PasswordHints } from "~/components/PasswordHints";
@@ -60,7 +60,10 @@ export async function action({ request }: { request: Request }) {
   }
 
   const db = getDb();
-  if (db.prepare("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)").get(username)) {
+  if (
+    db.prepare("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)").get(username) ||
+    isReservedUsername(db, username)
+  ) {
     return { error: "Username is already taken." };
   }
   if (db.prepare("SELECT 1 FROM users WHERE LOWER(email) = ?").get(email)) {
@@ -109,8 +112,7 @@ export async function action({ request }: { request: Request }) {
 }
 
 function getOrigin(request: Request): string {
-  const url = new URL(request.url);
-  return url.origin;
+  return process.env.ORIGIN ?? new URL(request.url).origin;
 }
 
 export default function Signup() {
