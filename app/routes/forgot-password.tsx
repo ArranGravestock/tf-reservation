@@ -9,7 +9,7 @@ export function meta({}: Route.MetaArgs) {
 export async function action({ request }: Route.ActionArgs) {
   const formData = await request.formData();
   const email = String(formData.get("email") ?? "").trim();
-  const result = await requestPasswordReset(email);
+  const result = await requestPasswordReset(request, email);
   if (result.error) return { error: result.error };
   return { success: true };
 }

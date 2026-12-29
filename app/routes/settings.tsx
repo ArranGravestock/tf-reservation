@@ -4,6 +4,7 @@ import type { Route } from "./+types/settings";
 import {
   createAccountDeletionToken,
   createVerificationToken,
+  refreshSession,
   requireVerifiedUser,
   verifyPassword,
   updateUserProfile,
@@ -134,7 +135,7 @@ export async function action({ request }: { request: Request }) {
     db.prepare(
       "UPDATE users SET verification_token = ?, verification_expires = ? WHERE id = ?"
     ).run(token, Math.floor(expires / 1000), user.id);
-    const verifyUrl = `${new URL(request.url).origin}/verify-email?token=${token}`;
+    const verifyUrl = `${process.env.ORIGIN ?? new URL(request.url).origin}/verify-email?token=${token}`;
     if (isEmailConfigured()) {
       try {
         await sendVerificationEmail(email, verifyUrl, user.username);
@@ -185,7 +186,7 @@ export async function action({ request }: { request: Request }) {
       newPassword,
     });
     if (error) return { intent: "password", error: error.error };
-    return redirect("/settings?updated=password");
+    return redirect("/settings?updated=password", { headers: await refreshSession(request, user.id) });
   }
 
   if (intent === "request-deletion") {
@@ -199,7 +200,7 @@ export async function action({ request }: { request: Request }) {
     const { token, expires } = createAccountDeletionToken();
     const db = getDb();
     setAccountDeletionToken(db, user.id, token, Math.floor(expires / 1000));
-    const confirmUrl = `${new URL(request.url).origin}/delete-account/confirm?token=${token}`;
+    const confirmUrl = `${process.env.ORIGIN ?? new URL(request.url).origin}/delete-account/confirm?token=${token}`;
     if (isEmailConfigured()) {
       try {
         await sendAccountDeletionConfirmEmail(user.email, confirmUrl, user.username);

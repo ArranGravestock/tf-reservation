@@ -1,8 +1,11 @@
 import { createCookieSessionStorage } from "react-router";
 
-const sessionSecret =
-  (typeof process.env.SESSION_SECRET === "string" && process.env.SESSION_SECRET.trim()) ||
-  "dev-secret-change-in-production";
+const configuredSecret = process.env.SESSION_SECRET?.trim();
+// The fallback is public (it's in the repo), so anyone could forge a login with it.
+if (!configuredSecret && process.env.NODE_ENV === "production") {
+  throw new Error("SESSION_SECRET must be set in production.");
+}
+const sessionSecret = configuredSecret || "dev-secret-change-in-production";
 
 export const sessionStorage = createCookieSessionStorage({
   cookie: {

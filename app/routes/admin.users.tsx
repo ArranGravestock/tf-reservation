@@ -104,7 +104,7 @@ export async function action({ request }: Route.ActionArgs) {
       db.prepare(
         "UPDATE users SET verification_token = ?, verification_expires = ? WHERE id = ?"
       ).run(token, Math.floor(expires / 1000), targetUserId);
-      const origin = new URL(request.url).origin;
+      const origin = process.env.ORIGIN ?? new URL(request.url).origin;
       lastLink = `${origin}/verify-email?token=${token}`;
       if (isEmailConfigured()) {
         // Isolate each send so one SMTP failure doesn't abort the whole batch.

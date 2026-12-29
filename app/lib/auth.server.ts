@@ -1,10 +1,11 @@
 import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
 import { redirect } from "react-router";
-import { getDb, type User } from "./db.server";
+import { getDb, isReservedUsername, type User } from "./db.server";
 import { getSession, commitSession, destroySession } from "./session.server";
 import { isEmailConfigured, sendPasswordResetEmail } from "./email.server";
 import { validatePassword } from "./password";
+import { clearHits, clientIp, isLimited, recordHit } from "./rateLimit.server";
 
 const SALT_ROUNDS = 10;
 
@@ -18,11 +19,31 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
 
 export async function getUserId(request: Request): Promise<number | null> {
   const session = await getSession(request);
-  const userId = session.get("userId");
-  if (typeof userId === "number") return userId;
-  if (typeof userId === "string") return parseInt(userId, 10) || null;
-  return null;
+  const raw = session.get("userId");
+  const userId = typeof raw === "string" ? parseInt(raw, 10) : raw;
+  if (typeof userId !== "number" || !userId) return null;
+  // Changing a password bumps session_version, which signs out every older session.
+  // Sessions from before this check carry no version and count as 0.
+  const row = getDb().prepare("SELECT session_version FROM users WHERE id = ?").get(userId) as
+    | { session_version: number }
+    | undefined;
+  if (!row || row.session_version !== (session.get("sessionVersion") ?? 0)) return null;
+  return userId;
 }
+
+/** Cookie for a session that is valid for the user's current session_version. */
+async function sessionHeaders(request: Request, userId: number): Promise<Headers> {
+  const row = getDb().prepare("SELECT session_version FROM users WHERE id = ?").get(userId) as { session_version: number };
+  const session = await getSession(request);
+  session.set("userId", userId);
+  session.set("sessionVersion", row.session_version);
+  const headers = new Headers();
+  headers.set("Set-Cookie", await commitSession(session));
+  return headers;
+}
+
+/** Keep this device signed in after a password change has signed out the others. */
+export const refreshSession = sessionHeaders;
 
 export async function getUser(request: Request): Promise<User | null> {
   const userId = await getUserId(request);
@@ -71,6 +92,10 @@ export async function requireSuperAdmin(request: Request): Promise<User> {
   return user;
 }
 
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+// Compared against when the user doesn't exist, so response time doesn't reveal which accounts do.
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), SALT_ROUNDS);
+
 export async function login(
   request: Request,
   identifier: string,
@@ -79,17 +104,22 @@ export async function login(
   const db = getDb();
   // Accept either a username or an email address (both case-insensitive).
   const normalized = identifier.trim().toLowerCase();
+  const ip = clientIp(request);
+  const ipKey = `login:ip:${ip}`;
+  const pairKey = `login:pair:${ip}:${normalized}`;
+  if (isLimited(pairKey, 8, LOGIN_WINDOW_MS) || isLimited(ipKey, 40, LOGIN_WINDOW_MS)) {
+    return { error: "Too many attempts. Please wait 15 minutes and try again." };
+  }
+  // Count the attempt before the (slow) password check so parallel guesses can't slip through.
+  recordHit(ipKey);
+  recordHit(pairKey);
   const user = db
     .prepare("SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?")
     .get(normalized, normalized) as User | undefined;
-  if (!user) return { error: "Invalid username or password" };
-  const ok = await verifyPassword(password, user.password_hash);
-  if (!ok) return { error: "Invalid username or password" };
-  const session = await getSession(request);
-  session.set("userId", user.id);
-  const headers = new Headers();
-  headers.set("Set-Cookie", await commitSession(session));
-  return { headers };
+  const ok = await verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
+  if (!user || !ok) return { error: "Invalid username or password" };
+  clearHits(pairKey);
+  return { headers: await sessionHeaders(request, user.id) };
 }
 
 export async function logout(request: Request): Promise<Headers> {
@@ -120,10 +150,17 @@ export function createAccountDeletionToken(): { token: string; expires: number }
 }
 
 /** Request password reset: find user by email, set token, and send reset link. In dev, logs link to console. */
-export async function requestPasswordReset(email: string): Promise<{ error?: string; ok?: true }> {
+export async function requestPasswordReset(request: Request, email: string): Promise<{ error?: string; ok?: true }> {
   const db = getDb();
   const normalized = String(email).trim().toLowerCase();
   if (!normalized) return { error: "Please enter your email address." };
+  const ipKey = `reset:ip:${clientIp(request)}`;
+  const emailKey = `reset:email:${normalized}`;
+  const hour = 60 * 60 * 1000;
+  // Same answer as a successful request, so this doesn't reveal anything either.
+  if (isLimited(ipKey, 10, hour) || isLimited(emailKey, 3, hour)) return { ok: true };
+  recordHit(ipKey);
+  recordHit(emailKey);
   const user = db.prepare("SELECT id, email FROM users WHERE email = ?").get(normalized) as
     | { id: number; email: string }
     | undefined;
@@ -172,7 +209,7 @@ export async function resetPasswordWithToken(
   // Clicking a reset link delivered to the user's inbox proves they control the
   // email address, so treat the account as verified on a successful reset.
   db.prepare(
-    "UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL, email_verified = 1, ever_verified = 1, verification_token = NULL, verification_expires = NULL WHERE id = ?"
+    "UPDATE users SET password_hash = ?, session_version = session_version + 1, reset_token = NULL, reset_token_expires = NULL, email_verified = 1, ever_verified = 1, verification_token = NULL, verification_expires = NULL WHERE id = ?"
   ).run(hash, user.id);
   return null;
 }
@@ -229,6 +266,9 @@ export async function updateUserProfile(
     ) {
       return { error: "Username is already taken." };
     }
+    if (u.toLowerCase() !== user.username.toLowerCase() && isReservedUsername(db, u)) {
+      return { error: "Username is already taken." };
+    }
     db.prepare("UPDATE users SET username = ? WHERE id = ?").run(u, userId);
   }
 
@@ -250,7 +290,7 @@ export async function updateUserProfile(
     });
     if (pwError) return { error: pwError };
     const hash = await hashPassword(options.newPassword);
-    db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hash, userId);
+    db.prepare("UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?").run(hash, userId);
   }
 
   return null;
